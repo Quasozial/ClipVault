@@ -38,6 +38,10 @@ struct AudioLayout {
 }
 
 static PIPE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// How long stopping the audio sources may take before their threads are left behind.
+const AUDIO_STOP_WAIT: Duration = Duration::from_secs(5);
+
 impl AudioLayout {
     fn create(plan: Vec<(SourceKind, &'static str)>, levels: &mpsc::Sender<Level>) -> anyhow::Result<AudioLayout> {
         let generation = PIPE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -365,8 +369,15 @@ impl CaptureController {
 
     async fn drop_audio(&mut self) {
         if let Some(a) = self.audio.take() {
-            // Dropping joins the capture threads: keep that off the async workers.
-            let _ = tokio::task::spawn_blocking(move || drop(a)).await;
+            // Dropping joins the capture threads: keep that off the async
+            // workers, and bounded: a WASAPI call on a removed device or a
+            // restarting audio service can hang, and this is the control loop.
+            // Pipe names are unique per layout, so a stuck thread left behind
+            // does not collide with the next one.
+            let join = tokio::task::spawn_blocking(move || drop(a));
+            if tokio::time::timeout(AUDIO_STOP_WAIT, join).await.is_err() {
+                tracing::warn!("audio capture did not stop within {} s; leaving its threads behind", AUDIO_STOP_WAIT.as_secs());
+            }
         }
     }
 

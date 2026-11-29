@@ -78,6 +78,16 @@ const LIST_POLL: Duration = Duration::from_millis(250);
 /// FFmpeg logs of ended runs kept per session (the newest), for diagnosis.
 pub const KEEP_RUN_LOGS: usize = 10;
 const WATCHDOG_TICK: Duration = Duration::from_secs(1);
+/// How long a run waits for the native grabber to start (normally well under
+/// a second). Its setup can hang (a hung GPU, the window capture consent);
+/// after this the run fails and the stuck thread is left behind (pipe names
+/// are unique per run).
+const GRABBER_START_WAIT: Duration = Duration::from_secs(20);
+/// How long stopping the native grabber may take before its thread is left behind.
+const GRABBER_STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long `start`/`stop` wait for the old supervision task (which itself
+/// waits up to [`GRABBER_STOP_WAIT`]) before leaving it behind.
+const SUPERVISION_STOP_WAIT: Duration = Duration::from_secs(8);
 /// `CREATE_NO_WINDOW`: no console window flashes up for FFmpeg.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -596,13 +606,22 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
             let notice: crate::capture::hdr_grab::Notice = Arc::new(move |m| {
                 let _ = events.send(SupervisorEvent::Notice(m));
             });
-            let failed = match tokio::task::spawn_blocking(move || HdrGrabber::start(cfg, notice)).await {
-                Ok(Ok(g)) => {
+            // Raced against stop and bounded: a hung setup must not block the
+            // control loop. A start that still finishes later drops (stops)
+            // its grabber on its own.
+            let start = tokio::task::spawn_blocking(move || HdrGrabber::start(cfg, notice));
+            let started = tokio::select! {
+                _ = stop.cancelled() => return,
+                r = tokio::time::timeout(GRABBER_START_WAIT, start) => r,
+            };
+            let failed = match started {
+                Ok(Ok(Ok(g))) => {
                     grabber = Some(g);
                     None
                 }
-                Ok(Err(e)) => Some(format!("{e:#}")),
-                Err(e) => Some(e.to_string()),
+                Ok(Ok(Err(e))) => Some(format!("{e:#}")),
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some(format!("native capture did not start within {} s", GRABBER_START_WAIT.as_secs())),
             };
             if let Some(e) = failed {
                 match grab_failure(&spec, &e) {
@@ -748,14 +767,18 @@ fn hdr_grab_config(spec: &CaptureSpec) -> Option<HdrGrabConfig> {
     })
 }
 
-/// Stops a grabber (joins its threads) off the async workers.
+/// Stops a grabber (joins its threads) off the async workers, waiting at most
+/// [`GRABBER_STOP_WAIT`] (a hung GPU call would otherwise block supervision).
 async fn drop_grabber(g: Option<HdrGrabber>) {
     if let Some(g) = g {
         let dropped = g.dropped_frames();
         if dropped > 0 {
             tracing::warn!("native capture: {dropped} frames dropped because FFmpeg read too slowly");
         }
-        let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+        let join = tokio::task::spawn_blocking(move || drop(g));
+        if tokio::time::timeout(GRABBER_STOP_WAIT, join).await.is_err() {
+            tracing::warn!("native capture did not stop within {} s; leaving its thread behind", GRABBER_STOP_WAIT.as_secs());
+        }
     }
 }
 
@@ -825,7 +848,11 @@ impl Supervisor {
     async fn shutdown(task: &mut Option<(CancellationToken, JoinHandle<()>)>) {
         if let Some((stop, handle)) = task.take() {
             stop.cancel();
-            let _ = handle.await;
+            // Bounded: the control loop calls this. A task still stuck is left
+            // behind (cancelled; its files are its own run's).
+            if tokio::time::timeout(SUPERVISION_STOP_WAIT, handle).await.is_err() {
+                tracing::warn!("capture supervision did not stop within {} s; leaving it behind", SUPERVISION_STOP_WAIT.as_secs());
+            }
         }
     }
 
