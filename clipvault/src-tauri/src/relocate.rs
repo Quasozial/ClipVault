@@ -2,7 +2,8 @@
 //! changed in Settings), keeping titles, tags, markers and trims: only each
 //! clip's file and its `path` row move.
 //!
-//! * Only clips stored directly in `from` move; other files there stay.
+//! * Only clips stored directly in `from` move; other files there stay, and
+//!   so do imported Moments clips (not ClipVault's files).
 //! * Same drive: a rename. Another drive: copy to `<name>.mp4.moving` (left
 //!   behind by a crash, removed by `compress::clean_stale_temps`), compare the
 //!   size, rename to `.mp4`, update the row, then delete the original. The
@@ -112,10 +113,13 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-/// Library clips stored directly in `dir`, oldest first.
+/// Library clips stored directly in `dir`, oldest first. Imported Moments
+/// clips are not ClipVault's files ([`crate::library::is_foreign`]): never moved.
 fn clips_in(conn: &Connection, dir: &Path) -> Result<Vec<Clip>> {
-    let mut v: Vec<Clip> =
-        clips::list(conn, ClipFilter::default())?.into_iter().filter(|c| c.path.parent().is_some_and(|p| same_dir(p, dir))).collect();
+    let mut v: Vec<Clip> = clips::list(conn, ClipFilter::default())?
+        .into_iter()
+        .filter(|c| !crate::library::is_foreign(c) && c.path.parent().is_some_and(|p| same_dir(p, dir)))
+        .collect();
     v.sort_by_key(|c| c.recorded_at);
     Ok(v)
 }
@@ -351,8 +355,12 @@ mod tests {
         for copy in [false, true] {
             let fx = fixture(&[("a", "A.mp4"), ("m1", "M.mp4")]);
             let r = run(&fx, copy, &|_| false);
-            assert_eq!((r.moved, r.failed.len()), (2, 0), "copy={copy}");
-            for (id, name) in [("a", "A.mp4"), ("m1", "M.mp4")] {
+            assert_eq!((r.moved, r.failed.len()), (1, 0), "copy={copy}");
+            // The imported Moments clip is not ClipVault's file: it stays.
+            assert_eq!(path_of(&fx, "m1"), fx.from.join("M.mp4"));
+            assert_eq!(std::fs::read(fx.from.join("M.mp4")).unwrap(), b"m1");
+            assert!(!fx.to.join("M.mp4").exists());
+            for (id, name) in [("a", "A.mp4")] {
                 let p = path_of(&fx, id);
                 assert_eq!(p, fx.to.join(name));
                 assert_eq!(std::fs::read(&p).unwrap(), id.as_bytes());
@@ -389,7 +397,7 @@ mod tests {
 
     #[test]
     fn only_clips_directly_in_from_count() {
-        let fx = fixture(&[("a", "A.mp4")]);
+        let fx = fixture(&[("a", "A.mp4"), ("m1", "M.mp4")]);
         let sub = fx.from.join("Exported Clips");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("X.mp4"), b"xx").unwrap();
