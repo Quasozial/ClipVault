@@ -234,12 +234,13 @@ fn generate_thumb_locked(ffmpeg: &Path, video: &Path, out: &Path, at_s: f64) -> 
     crate::thumbs::generate_thumbnail(ffmpeg, video, out, at_s)
 }
 
-/// Whether a stored thumbnail path can be shown: an existing file directly in
-/// `thumbs_dir` (the only folder the webview may read thumbnails from). Paths
-/// from an older data folder, a sandbox redirect or a hand-edited DB fail this.
+/// Whether a stored thumbnail path can be shown: an existing, non-empty file
+/// directly in `thumbs_dir` (the only folder the webview may read thumbnails
+/// from). Paths from an older data folder, a sandbox redirect or a hand-edited
+/// DB fail this, and so does an empty file left by an interrupted write.
 fn usable_thumb(p: &Path, thumbs_dir: &Path) -> bool {
     use std::path::Component;
-    if p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) || !p.is_file() {
+    if p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) || !crate::thumbs::nonempty_file(p) {
         return false;
     }
     let (Some(parent), dir) = (p.parent(), dunce::simplified(thumbs_dir)) else { return false };
@@ -306,24 +307,60 @@ pub fn strip_path(thumbs_dir: &Path, id: &str) -> PathBuf {
 /// first use and cached next to the thumbnails. `Ok(None)` when the video is
 /// missing. Shares [`THUMB_LOCK`] with thumbnails: one FFmpeg at a time.
 pub fn ensure_scrub_strip(db: &Mutex<Connection>, ffmpeg: &Path, thumbs_dir: &Path, id: &str) -> Result<Option<String>> {
+    ensure_scrub_strip_with(db, thumbs_dir, id, &|video, out, start, span| crate::thumbs::generate_strip(ffmpeg, video, out, start, span))
+}
+
+/// Strip writer: `(video, out, start_s, span_s)`.
+type StripGen<'a> = dyn Fn(&Path, &Path, f64, f64) -> Result<()> + 'a;
+
+/// [`ensure_scrub_strip`] with the strip generation injected.
+fn ensure_scrub_strip_with(db: &Mutex<Connection>, thumbs_dir: &Path, id: &str, generate: &StripGen) -> Result<Option<String>> {
     let out = strip_path(thumbs_dir, id);
     let clip = get_clip(&crate::locks::lock(db), id)?;
     if !clip.path.is_file() {
         return Ok(None);
     }
-    if out.is_file() {
+    if crate::thumbs::nonempty_file(&out) {
         return Ok(Some(out.to_string_lossy().into_owned()));
     }
     let _guard = THUMB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if out.is_file() {
+    if crate::thumbs::nonempty_file(&out) {
         return Ok(Some(out.to_string_lossy().into_owned()));
     }
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let (start, span) = crate::thumbs::strip_window(clip.duration_s, clip.trim_in, clip.trim_out);
-    crate::thumbs::generate_strip(ffmpeg, &clip.path, &out, start, span)?;
-    Ok(Some(out.to_string_lossy().into_owned()))
+    // `set_trim` may change the range (and drop the strip) while FFmpeg runs, so
+    // the strip is made under a temp name and only published if the range it
+    // was made for is still current, checked and renamed under the DB lock
+    // (`set_trim` updates the row under that lock before calling `forget_strip`).
+    let mut clip = clip;
+    for _ in 0..3 {
+        let window = crate::thumbs::strip_window(clip.duration_s, clip.trim_in, clip.trim_out);
+        let staged = crate::thumbs::temp_sibling(&out);
+        generate(&clip.path, &staged, window.0, window.1)?;
+        let conn = crate::locks::lock(db);
+        let now = match get_clip(&conn, id) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_file(&staged);
+                return Err(e);
+            }
+        };
+        if crate::thumbs::strip_window(now.duration_s, now.trim_in, now.trim_out) == window {
+            let r = std::fs::rename(&staged, &out);
+            drop(conn);
+            if let Err(e) = r {
+                let _ = std::fs::remove_file(&staged);
+                bail!("could not store the scrub strip at {}: {e}", out.display());
+            }
+            return Ok(Some(out.to_string_lossy().into_owned()));
+        }
+        drop(conn);
+        let _ = std::fs::remove_file(&staged);
+        clip = now;
+    }
+    Ok(None)
 }
 
 /// Drops a cached strip (trim changed, clip deleted). Errors are ignored.
@@ -807,6 +844,52 @@ mod tests {
     }
 
     #[test]
+    fn scrub_strip_regenerates_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("a.mp4");
+        std::fs::write(&video, b"x").unwrap();
+        let mut c = clip("a", "A", "RL", &[], "2026-11-01T10:00:00+01:00");
+        c.path = video;
+        let conn = open_memory().unwrap();
+        crate::db::clips::insert(&conn, &c).unwrap();
+        let db = Mutex::new(conn);
+        let strip = strip_path(dir.path(), "a");
+        std::fs::write(&strip, b"").unwrap();
+        let got = ensure_scrub_strip_with(&db, dir.path(), "a", &|_, out, _, _| Ok(std::fs::write(out, b"new")?)).unwrap();
+        assert_eq!(got.as_deref(), Some(strip.to_string_lossy().as_ref()));
+        assert_eq!(std::fs::read(&strip).unwrap(), b"new");
+    }
+
+    #[test]
+    fn scrub_strip_for_a_stale_trim_is_never_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("a.mp4");
+        std::fs::write(&video, b"x").unwrap();
+        let mut c = clip("a", "A", "RL", &[], "2026-11-01T10:00:00+01:00");
+        c.path = video;
+        c.duration_s = 60.0;
+        let conn = open_memory().unwrap();
+        crate::db::clips::insert(&conn, &c).unwrap();
+        let db = Mutex::new(conn);
+        let calls = std::cell::Cell::new(0);
+        let generate = |_: &Path, out: &Path, start: f64, span: f64| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                // The user trims while FFmpeg works on the old range.
+                set_trim(&crate::locks::lock(&db), "a", Some(10.0), Some(20.0)).unwrap();
+                forget_strip(dir.path(), "a");
+            }
+            Ok(std::fs::write(out, format!("{start}+{span}"))?)
+        };
+        let got = ensure_scrub_strip_with(&db, dir.path(), "a", &generate).unwrap();
+        assert!(got.is_some());
+        assert_eq!(calls.get(), 2, "regenerated for the new range");
+        assert_eq!(std::fs::read_to_string(strip_path(dir.path(), "a")).unwrap(), "10+10");
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 2, "only the video and the strip, no temp files: {names:?}");
+    }
+
+    #[test]
     fn scrub_strip_none_when_video_missing() {
         let dir = tempfile::tempdir().unwrap();
         let conn = open_memory().unwrap();
@@ -1020,6 +1103,8 @@ mod tests {
         std::fs::create_dir_all(&thumbs).unwrap();
         let inside = thumbs.join("x.jpg");
         assert!(!usable_thumb(&inside, &thumbs), "missing file");
+        std::fs::write(&inside, b"").unwrap();
+        assert!(!usable_thumb(&inside, &thumbs), "empty file from an interrupted write");
         std::fs::write(&inside, b"jpg").unwrap();
         assert!(usable_thumb(&inside, &thumbs));
         let outside = dir.path().join("x.jpg");
