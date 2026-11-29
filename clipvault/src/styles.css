@@ -1083,6 +1083,10 @@ select.chip-more {
 .empty .btn {
   margin-top: 12px;
 }
+.empty-actions {
+  display: flex;
+  gap: 8px;
+}
 
 /* ----- clip view ----- */
 

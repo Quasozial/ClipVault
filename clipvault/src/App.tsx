@@ -3,6 +3,7 @@ import { canDecodeHevc } from "./lib/player";
 import { useEffect } from "react";
 import { HealthStatus, Toasts } from "./components/ui";
 import { UpdateDialog } from "./components/UpdateDialog";
+import { ErrorBoundary, pageKey } from "./components/ErrorBoundary";
 import { startUpdateChecks } from "./lib/updater";
 import { ClipView } from "./pages/ClipView";
 import { Library } from "./pages/Library";
@@ -53,9 +54,11 @@ export default function App() {
         <HealthStatus health={health} />
       </header>
       <main className="page">
-        {route.page === "library" && <Library />}
-        {route.page === "clip" && <ClipView key={route.id} id={route.id} />}
-        {route.page === "settings" && <Settings section={route.section} />}
+        <ErrorBoundary key={pageKey(route)}>
+          {route.page === "library" && <Library />}
+          {route.page === "clip" && <ClipView key={route.id} id={route.id} />}
+          {route.page === "settings" && <Settings section={route.section} />}
+        </ErrorBoundary>
       </main>
       <Toasts />
       <UpdateDialog />
