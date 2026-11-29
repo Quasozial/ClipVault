@@ -115,13 +115,15 @@ mod e2e {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("Pat's e2e");
         let data = base.join("data");
-        let mut s = Settings::default();
-        s.buffer_dir = base.join("buffer");
-        s.capture_dir = base.join("Game Clips");
-        s.save_length_s = save_length_s;
-        s.max_save_length_s = 30;
-        s.output_height = 720;
-        s.bitrate_kbps = 8000;
+        let s = Settings {
+            buffer_dir: base.join("buffer"),
+            capture_dir: base.join("Game Clips"),
+            save_length_s,
+            max_save_length_s: 30,
+            output_height: 720,
+            bitrate_kbps: 8000,
+            ..Default::default()
+        };
         s.save(&data.join("settings.json")).unwrap();
         {
             let conn = db::open(&data.join("library.db")).unwrap();

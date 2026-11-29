@@ -147,10 +147,8 @@ pub(crate) fn parse_tags(json: &str) -> Vec<String> {
             Value::Object(o) => ["name", "label", "value"].iter().find_map(|k| o.get(*k).and_then(Value::as_str)),
             _ => None,
         };
-        if let Some(s) = s.map(str::trim).filter(|s| !s.is_empty()) {
-            if !out.iter().any(|t| t == s) {
-                out.push(s.to_string());
-            }
+        if let Some(s) = s.map(str::trim).filter(|s| !s.is_empty()) && !out.iter().any(|t| t == s) {
+            out.push(s.to_string());
         }
     }
     out
@@ -234,15 +232,13 @@ pub fn merge_imported_settings(current: &Settings, imported: &ImportedSettings) 
     let mut out = current.clone();
     // Only values ClipVault itself accepts (see `library::validate_settings`):
     // an absolute folder, 30 or 60 fps.
-    if let Some(dir) = imported.capture_dir.as_ref().filter(|d| d.is_absolute()) {
-        if current.capture_dir == defaults.capture_dir {
-            out.capture_dir = dir.clone();
-        }
+    if let Some(dir) = imported.capture_dir.as_ref().filter(|d| d.is_absolute())
+        && current.capture_dir == defaults.capture_dir
+    {
+        out.capture_dir = dir.clone();
     }
-    if let Some(fps) = imported.fps.filter(|f| matches!(f, 30 | 60)) {
-        if current.fps == defaults.fps {
-            out.fps = fps;
-        }
+    if let Some(fps) = imported.fps.filter(|f| matches!(f, 30 | 60)) && current.fps == defaults.fps {
+        out.fps = fps;
     }
     (out != *current).then_some(out)
 }
@@ -699,9 +695,7 @@ mod tests {
         assert_eq!((s.fps, s.capture_dir.clone()), (30, PathBuf::from(r"F:\Moments")));
         assert_eq!(s.monitor_id, None);
         assert!(r.settings_changed);
-        let mut s2 = Settings::default();
-        s2.fps = 120;
-        s2.capture_dir = r"G:\Mine".into();
+        let mut s2 = Settings { fps: 120, capture_dir: r"G:\Mine".into(), ..Default::default() };
         let r2 = import_moments(&f.gg, &conn, &mut s2, Path::new("none"), &ImportOptions::default(), |_, _| {}).unwrap();
         assert_eq!((s2.fps, s2.capture_dir), (120, PathBuf::from(r"G:\Mine")));
         assert!(!r2.settings_changed);
@@ -726,8 +720,7 @@ mod tests {
     #[test]
     fn merge_preserves_unrelated_changes() {
         let imp = ImportedSettings { capture_dir: Some(r"F:\Moments".into()), fps: Some(30) };
-        let mut cur = Settings::default();
-        cur.bitrate_kbps = 12345;
+        let cur = Settings { bitrate_kbps: 12345, ..Default::default() };
         let m = merge_imported_settings(&cur, &imp).unwrap();
         assert_eq!(m.bitrate_kbps, 12345);
         assert_eq!((m.fps, m.capture_dir), (30, PathBuf::from(r"F:\Moments")));
@@ -736,8 +729,7 @@ mod tests {
     #[test]
     fn merge_does_not_overwrite_user_choice() {
         let imp = ImportedSettings { capture_dir: Some(r"F:\Moments".into()), fps: Some(30) };
-        let mut cur = Settings::default();
-        cur.capture_dir = r"G:\Mine".into();
+        let mut cur = Settings { capture_dir: r"G:\Mine".into(), ..Default::default() };
         let m = merge_imported_settings(&cur, &imp).unwrap();
         assert_eq!((m.capture_dir, m.fps), (PathBuf::from(r"G:\Mine"), 30));
         cur.fps = 120;

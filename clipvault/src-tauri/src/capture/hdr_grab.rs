@@ -263,7 +263,7 @@ impl HdrGrabber {
     /// DXGI output 2`) before returning if the GPU side cannot be set up; the
     /// pipe is listening when this returns.
     pub fn start(cfg: HdrGrabConfig, notice: Notice) -> Result<HdrGrabber> {
-        if cfg.out_w == 0 || cfg.out_h == 0 || cfg.out_w % 4 != 0 || cfg.out_h % 2 != 0 || cfg.fps == 0 {
+        if cfg.out_w == 0 || cfg.out_h == 0 || !cfg.out_w.is_multiple_of(4) || !cfg.out_h.is_multiple_of(2) || cfg.fps == 0 {
             bail!("unsupported HDR capture size {}x{}@{}", cfg.out_w, cfg.out_h, cfg.fps);
         }
         let pipe = Arc::new(FramePipe::new(&cfg.pipe_name, nv12_size(cfg.out_w, cfg.out_h))?);
@@ -768,10 +768,8 @@ mod imp {
                 self.cursor_visible = info.PointerPosition.Visible.as_bool();
                 self.cursor_pos = [info.PointerPosition.Position.x, info.PointerPosition.Position.y];
             }
-            if info.PointerShapeBufferSize > 0 {
-                if let Err(e) = self.update_cursor(dup, info.PointerShapeBufferSize) {
-                    tracing::debug!("native capture: cursor shape: {e:#}");
-                }
+            if info.PointerShapeBufferSize > 0 && let Err(e) = self.update_cursor(dup, info.PointerShapeBufferSize) {
+                tracing::debug!("native capture: cursor shape: {e:#}");
             }
             if info.LastPresentTime == 0 && self.frame.is_some() {
                 return Ok(false); // mouse-only update
@@ -1051,7 +1049,7 @@ mod tests {
     fn ticks_land_just_before_epoch_frame_boundaries() {
         let lead = WRITE_LEAD.as_secs_f64();
         for fps in [30u32, 60, 120] {
-            for now in [1_795_000_000.0f64, 1_795_000_000.004, 1_795_000_000.0165, 1_795_000_000.9999] {
+            for now in [1_795_000_000.0f64, 1_795_000_000.004, 1_795_000_000.016_5, 1_795_000_000.999_9] {
                 let t = next_tick(now, fps);
                 assert!(t > now, "{fps} {now} -> {t}");
                 assert!(t - now <= 1.0 / fps as f64 + 1e-9, "{fps} {now} -> {t}");

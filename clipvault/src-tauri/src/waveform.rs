@@ -177,20 +177,18 @@ pub fn audio_tracks(ffmpeg: &Path, video: &Path, cache_dir: &Path, id: &str) -> 
     let _clip_lock = CLIP_LOCKS.lock(&safe);
     let meta_path = cache_dir.join(format!("{safe}.audio.json"));
     let (source_len, source_mtime) = stamp(video);
-    if let Ok(bytes) = std::fs::read(&meta_path) {
-        if let Ok(m) = serde_json::from_slice::<CacheMeta>(&bytes) {
-            if m.version == CACHE_VERSION
-                && m.source_len == source_len
-                && m.source_mtime == source_mtime
-                && m.tracks.iter().all(|t| Path::new(&t.path).is_file())
-            {
-                // Marks the clip as recently used for eviction.
-                if let Ok(f) = std::fs::File::options().write(true).open(&meta_path) {
-                    let _ = f.set_modified(std::time::SystemTime::now());
-                }
-                return Ok(m.tracks);
-            }
+    if let Ok(bytes) = std::fs::read(&meta_path)
+        && let Ok(m) = serde_json::from_slice::<CacheMeta>(&bytes)
+        && m.version == CACHE_VERSION
+        && m.source_len == source_len
+        && m.source_mtime == source_mtime
+        && m.tracks.iter().all(|t| Path::new(&t.path).is_file())
+    {
+        // Marks the clip as recently used for eviction.
+        if let Ok(f) = std::fs::File::options().write(true).open(&meta_path) {
+            let _ = f.set_modified(std::time::SystemTime::now());
         }
+        return Ok(m.tracks);
     }
     std::fs::create_dir_all(cache_dir).with_context(|| format!("cannot create {}", cache_dir.display()))?;
 
@@ -218,15 +216,14 @@ pub fn audio_tracks(ffmpeg: &Path, video: &Path, cache_dir: &Path, id: &str) -> 
 
     // The old metadata goes first: it must never vouch for half-replaced tracks.
     let _ = std::fs::remove_file(&meta_path);
-    for n in 0..titles.len() {
-        std::fs::rename(&tmp_m4a[n], m4a(n)).with_context(|| format!("storing {}", m4a(n).display()))?;
+    for (n, tmp) in tmp_m4a.iter().enumerate() {
+        std::fs::rename(tmp, m4a(n)).with_context(|| format!("storing {}", m4a(n).display()))?;
     }
     let mut tracks = Vec::with_capacity(titles.len());
     for (n, title) in titles.iter().enumerate() {
         let bytes = std::fs::read(&tmp_raw[n]).with_context(|| format!("reading {}", tmp_raw[n].display()))?;
         let _ = std::fs::remove_file(&tmp_raw[n]);
-        let samples: Vec<f32> =
-            bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let (label, kind) = classify(title, n, titles.len());
         tracks.push(AudioTrack {
             index: n,

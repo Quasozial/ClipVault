@@ -58,6 +58,7 @@ const MAX_LAYOUT_INFOS: usize = 16;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // one per save, never stored in bulk: boxing buys nothing
 pub enum SaveOutcome {
     Saved { clip: Clip, gap: bool, short: bool },
     NotRecording,
@@ -308,7 +309,7 @@ impl SaveService {
 }
 
 fn latest_end(index: &Mutex<SegmentIndex>) -> Option<SystemTime> {
-    locks::lock(&index).latest_end()
+    locks::lock(index).latest_end()
 }
 
 fn seg_secs(s: &Segment) -> f64 {
@@ -324,7 +325,7 @@ fn snapshot_and_link(
     to: SystemTime,
     temp: &Path,
 ) -> Result<(bool, u64, Vec<Segment>), String> {
-    let selection = locks::lock(&index).select(from, to);
+    let selection = locks::lock(index).select(from, to);
     let layout = selection.layout;
     if selection.segments.is_empty() {
         return Ok((selection.has_gap, layout, Vec::new()));
@@ -395,10 +396,8 @@ async fn run_concat_with(
     let mut child = cmd.spawn().map_err(|e| format!("could not run FFmpeg {}: {e}", ffmpeg.display()))?;
     // Dies with ClipVault even on a crash or force-kill (see capture::job).
     #[cfg(windows)]
-    if let Some(h) = child.raw_handle() {
-        if let Err(e) = crate::capture::job::assign(h) {
-            tracing::warn!("[save] concat FFmpeg not in kill-on-close job: {e}");
-        }
+    if let Some(h) = child.raw_handle() && let Err(e) = crate::capture::job::assign(h) {
+        tracing::warn!("[save] concat FFmpeg not in kill-on-close job: {e}");
     }
     on_spawn(&child);
     let reader = child.stderr.take().map(|mut err| {

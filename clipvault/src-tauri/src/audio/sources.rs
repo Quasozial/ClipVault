@@ -621,8 +621,7 @@ mod tests {
 
     #[test]
     fn plan_two_tracks_fallback() {
-        let mut s = Settings::default();
-        s.output_device = Some("{0.0.0.00000000}.{out}".into());
+        let mut s = Settings { output_device: Some("{0.0.0.00000000}.{out}".into()), ..Default::default() };
         let want = vec![
             (SourceKind::Mic { device: None }, "Mic"),
             (SourceKind::SystemLoopback { device: Some("{0.0.0.00000000}.{out}".into()) }, "Game/System"),
@@ -634,8 +633,7 @@ mod tests {
 
     #[test]
     fn plan_uses_mic_device_and_silence_when_disabled() {
-        let mut s = Settings::default();
-        s.mic_device = Some("{0.0.1.00000000}.{mic}".into());
+        let mut s = Settings { mic_device: Some("{0.0.1.00000000}.{mic}".into()), ..Default::default() };
         assert_eq!(plan_sources(&s, true)[0], (SourceKind::Mic { device: Some("{0.0.1.00000000}.{mic}".into()) }, "Mic"));
         s.mic_enabled = false;
         for supported in [true, false] {

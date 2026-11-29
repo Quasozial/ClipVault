@@ -231,7 +231,7 @@ pub struct WindowCandidate {
 /// largest `area`; ties go to the first.
 pub fn pick_game_window<'a>(cands: &'a [WindowCandidate], exes: &[String]) -> Option<&'a WindowCandidate> {
     let mut best: Option<&WindowCandidate> = None;
-    for c in cands.iter().filter(|c| exes.iter().any(|e| *e == c.exe)) {
+    for c in cands.iter().filter(|c| exes.contains(&c.exe)) {
         let better = best.is_none_or(|b| match (c.minimized, b.minimized) {
             (false, true) => true,
             (true, false) => false,
@@ -339,10 +339,8 @@ pub fn game_window(_exes: &[String]) -> Option<(isize, bool)> {
 /// first) monitor. `fell_back` is true when `wanted` was given but not found.
 /// With no displays at all, returns a placeholder for ddagrab output 0.
 pub fn resolve_display(displays: &[DisplayInfo], wanted: Option<&str>) -> (DisplayInfo, bool) {
-    if let Some(w) = wanted {
-        if let Some(d) = displays.iter().find(|d| d.id.eq_ignore_ascii_case(w)) {
-            return (d.clone(), false);
-        }
+    if let Some(w) = wanted && let Some(d) = displays.iter().find(|d| d.id.eq_ignore_ascii_case(w)) {
+        return (d.clone(), false);
     }
     let fell_back = wanted.is_some();
     let pick = displays.iter().find(|d| d.primary).or_else(|| displays.first()).cloned();

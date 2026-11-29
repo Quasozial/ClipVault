@@ -61,6 +61,12 @@ impl KeyedLocks {
     }
 }
 
+impl Default for KeyedLocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for KeyedGuard<'_> {
     fn drop(&mut self) {
         let mut busy = lock(&self.locks.busy);

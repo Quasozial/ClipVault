@@ -95,6 +95,7 @@ pub struct CaptureController {
 }
 
 impl CaptureController {
+    #[allow(clippy::too_many_arguments)] // wires the app's parts together once at startup; a builder would only add noise
     pub fn new(
         supervisor: Arc<Supervisor>,
         save: Arc<SaveService>,

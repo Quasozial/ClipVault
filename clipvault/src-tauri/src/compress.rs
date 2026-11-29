@@ -262,6 +262,7 @@ impl Compressor {
 
 pub use crate::ffmpeg_proc::Run;
 
+#[allow(clippy::large_enum_variant)] // one per compress job, never stored in bulk: boxing buys nothing
 pub enum Outcome {
     /// `None`: nothing to do (gone, unknown source, done).
     Done(Option<Clip>),

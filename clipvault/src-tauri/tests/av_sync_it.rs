@@ -65,7 +65,7 @@ mod av_sync {
             .args(["-map", "0:a:0", "-ac", "1", "-f", "f32le", "-"])
             .output()
             .unwrap();
-        o.stdout.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+        o.stdout.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
     }
 
     struct Measured {
@@ -173,10 +173,10 @@ mod av_sync {
         for seg in &segs {
             let first_audio = packet_pts(ff, seg, "a:0")[0] - shift;
             let samples = decode_audio(ff, seg);
-            if let Some((i, v)) = samples.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())) {
-                if v.abs() > best.0 {
-                    best = (v.abs(), first_audio + i as f64 / 48_000.0);
-                }
+            if let Some((i, v)) = samples.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                && v.abs() > best.0
+            {
+                best = (v.abs(), first_audio + i as f64 / 48_000.0);
             }
         }
         assert!(best.0 > 0.3, "impulse not found (peak {})", best.0);

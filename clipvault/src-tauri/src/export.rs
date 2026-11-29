@@ -185,6 +185,7 @@ pub fn export_clip(ffmpeg: &Path, clip: &Clip, capture_dir: &Path, enc: Encoder,
     }
     let t_in = clip.trim_in.unwrap_or(0.0).max(0.0);
     let t_out = clip.trim_out.unwrap_or(clip.duration_s).min(clip.duration_s);
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // also rejects NaN, which `t_out <= t_in` would let through
     if !(t_out > t_in) {
         bail!("The trim start must be before the trim end");
     }

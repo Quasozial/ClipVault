@@ -135,10 +135,8 @@ pub(super) async fn control_loop(
             }
         } else {
             // Same game, new process: follow its window (monitor, HDR white).
-            if let Some(t) = watcher.target() {
-                if ctl.follow_game_pid(t) {
-                    *locks::write(&core.target) = t.clone();
-                }
+            if let Some(t) = watcher.target() && ctl.follow_game_pid(t) {
+                *locks::write(&core.target) = t.clone();
             }
             ctl.recheck_game_monitor(&core.settings()).await;
         }
@@ -196,11 +194,9 @@ pub(super) async fn levels_loop(core: Arc<AppCore>, mut rx: mpsc::Receiver<Level
             (s.laugh_enabled, s.laugh_threshold_dbfs)
         };
         det.set_threshold(threshold);
-        if enabled {
-            if let Some(t) = det.feed_window(dbfs, at) {
-                tracing::info!("laugh marker");
-                core.bus.push(BusEvent { at: t, kind: MarkerKind::Laugh, label: "Laugh".into() });
-            }
+        if enabled && let Some(t) = det.feed_window(dbfs, at) {
+            tracing::info!("laugh marker");
+            core.bus.push(BusEvent { at: t, kind: MarkerKind::Laugh, label: "Laugh".into() });
         }
         if core.settings_open.load(Ordering::Relaxed) {
             core.ui.mic_level(dbfs);

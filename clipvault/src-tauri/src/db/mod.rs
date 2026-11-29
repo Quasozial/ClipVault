@@ -156,11 +156,9 @@ fn set_aside(path: &Path) -> Result<PathBuf> {
     std::fs::rename(path, &aside).with_context(|| format!("moving damaged library {} aside", path.display()))?;
     for suffix in ["-wal", "-shm"] {
         let from = sidecar(path, suffix);
-        if from.exists() {
-            if let Err(e) = std::fs::rename(&from, sidecar(&aside, suffix)) {
-                tracing::warn!("moving {} aside: {e}", from.display());
-                let _ = std::fs::remove_file(&from);
-            }
+        if from.exists() && let Err(e) = std::fs::rename(&from, sidecar(&aside, suffix)) {
+            tracing::warn!("moving {} aside: {e}", from.display());
+            let _ = std::fs::remove_file(&from);
         }
     }
     Ok(aside)

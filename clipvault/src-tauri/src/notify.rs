@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(&w[0..4], b"RIFF");
         let riff_len = u32::from_le_bytes(w[4..8].try_into().unwrap()) as usize;
         assert_eq!(riff_len + 8, w.len());
-        let s: Vec<i16> = w[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let s: Vec<i16> = w[44..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
         assert_eq!(s.len(), 44_100 / 2);
         // Starts and ends silent (no clicks), peak at the requested volume.
         assert!(s[0].abs() < 50 && s[s.len() - 1].abs() < 50);
@@ -319,7 +319,7 @@ mod tests {
         // 130 ms at 22.05 kHz, 2 bytes per sample.
         assert_eq!(data_len, (22_050 * 60 / 1000 + 22_050 * 70 / 1000) * 2);
         // Faded: starts at (near) zero, reaches a real amplitude.
-        let samples: Vec<i16> = w[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let samples: Vec<i16> = w[44..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
         assert!(samples[0].abs() < 100);
         assert!(samples.iter().map(|s| s.unsigned_abs()).max().unwrap() > 10_000);
     }

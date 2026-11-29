@@ -153,9 +153,11 @@ mod tests {
 
     #[test]
     fn hotkey_conflict_reported() {
-        let mut s = Settings::default();
-        s.hotkey_save = "Ctrl+Shift+F10".into();
-        s.hotkey_mark = "Ctrl+Shift+F10".into();
+        let s = Settings {
+            hotkey_save: "Ctrl+Shift+F10".into(),
+            hotkey_mark: "Ctrl+Shift+F10".into(),
+            ..Default::default()
+        };
         let mut b = FakeBackend::default();
         let (ok, errors) = register_bindings(&mut b, &bindings(&s));
         assert_eq!(errors.len(), 1, "{errors:?}");
@@ -169,8 +171,7 @@ mod tests {
 
     #[test]
     fn empty_hotkey_is_disabled_not_an_error() {
-        let mut s = Settings::default();
-        s.hotkey_mark = "  ".into();
+        let s = Settings { hotkey_mark: "  ".into(), ..Default::default() };
         let b = bindings(&s);
         assert_eq!(b.len(), 2);
         let (ok, errors) = register_bindings(&mut FakeBackend::default(), &b);

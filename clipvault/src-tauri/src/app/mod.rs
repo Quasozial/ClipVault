@@ -723,9 +723,7 @@ mod tests {
     /// without starting its loops. FFmpeg "exists" but is never run.
     pub(crate) fn test_core(dir: &std::path::Path) -> (Arc<AppCore>, Arc<RecUi>) {
         let data = dir.join("data");
-        let mut s = Settings::default();
-        s.buffer_dir = dir.join("buffer");
-        s.capture_dir = dir.join("clips");
+        let s = Settings { buffer_dir: dir.join("buffer"), capture_dir: dir.join("clips"), ..Default::default() };
         s.save(&data.join("settings.json")).unwrap();
         let ui = Arc::new(RecUi::default());
         let cfg = CoreConfig {

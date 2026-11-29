@@ -91,10 +91,10 @@ pub fn game_exes(g: &Game) -> Vec<String> {
         .map(|e| file_name_lower(e))
         .filter(|e| !e.is_empty())
         .collect();
-    if v.is_empty() {
-        if let Some(n) = g.path.as_deref().and_then(Path::to_str).map(file_name_lower).filter(|n| !n.is_empty()) {
-            v.push(n);
-        }
+    if v.is_empty()
+        && let Some(n) = g.path.as_deref().and_then(Path::to_str).map(file_name_lower).filter(|n| !n.is_empty())
+    {
+        v.push(n);
     }
     // Easy Anti-Cheat: `Game_EAC.exe` is only a bootstrap that starts
     // `Game.exe` (e.g. Rocket League); Moments stores the bootstrap's path.

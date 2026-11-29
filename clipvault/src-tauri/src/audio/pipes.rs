@@ -447,7 +447,7 @@ mod tests {
     fn read_f32s(f: &mut std::fs::File, n: usize) -> Vec<f32> {
         let mut bytes = vec![0u8; n * 4];
         f.read_exact(&mut bytes).unwrap();
-        bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+        bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
     }
 
     #[test]

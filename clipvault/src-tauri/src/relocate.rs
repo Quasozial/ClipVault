@@ -155,17 +155,13 @@ pub fn move_clips(
     let copy = crate::disk::volume_key(from) != crate::disk::volume_key(to);
     let todo = clips_in(&locks::lock(db), from)?;
     let bytes_total: u64 = todo.iter().map(|c| file_len(&c.path)).sum();
-    if copy {
-        if let Some(avail) = free(to) {
-            if avail < bytes_total + SPACE_MARGIN {
-                bail!(
-                    "not enough space on {}: the clips need {}, {} is free",
-                    to.display(),
-                    crate::disk::format_bytes(bytes_total + SPACE_MARGIN),
-                    crate::disk::format_bytes(avail)
-                );
-            }
-        }
+    if copy && let Some(avail) = free(to) && avail < bytes_total + SPACE_MARGIN {
+        bail!(
+            "not enough space on {}: the clips need {}, {} is free",
+            to.display(),
+            crate::disk::format_bytes(bytes_total + SPACE_MARGIN),
+            crate::disk::format_bytes(avail)
+        );
     }
     let mut report = MoveReport::default();
     let mut progress = MoveProgress { done: 0, total: todo.len() as u32, bytes_done: 0, bytes_total };
@@ -366,14 +362,13 @@ mod tests {
             assert_eq!(path_of(&fx, "m1"), fx.from.join("M.mp4"));
             assert_eq!(std::fs::read(fx.from.join("M.mp4")).unwrap(), b"m1");
             assert!(!fx.to.join("M.mp4").exists());
-            for (id, name) in [("a", "A.mp4")] {
-                let p = path_of(&fx, id);
-                assert_eq!(p, fx.to.join(name));
-                assert_eq!(std::fs::read(&p).unwrap(), id.as_bytes());
-                assert!(!fx.from.join(name).exists());
-                let c = clips::get(&locks::lock(&fx.db), id).unwrap().unwrap();
-                assert_eq!((c.title, c.tags, c.starred, c.trim_in), (format!("title {id}"), vec!["goal".to_string()], true, Some(1.0)));
-            }
+            let (id, name) = ("a", "A.mp4");
+            let p = path_of(&fx, id);
+            assert_eq!(p, fx.to.join(name));
+            assert_eq!(std::fs::read(&p).unwrap(), id.as_bytes());
+            assert!(!fx.from.join(name).exists());
+            let c = clips::get(&locks::lock(&fx.db), id).unwrap().unwrap();
+            assert_eq!((c.title, c.tags, c.starred, c.trim_in), (format!("title {id}"), vec!["goal".to_string()], true, Some(1.0)));
             let leftovers: Vec<_> = std::fs::read_dir(&fx.to).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(PARTIAL_SUFFIX)).collect();
             assert!(leftovers.is_empty());
         }

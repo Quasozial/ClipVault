@@ -242,10 +242,8 @@ fn packet_send_rate(text: &str) -> Option<f64> {
         let t = line.trim();
         if t.starts_with('[') {
             inside = is_section(t, INI_SECTION);
-        } else if inside {
-            if let Some(v) = section_key(t, "PacketSendRate") {
-                return v.parse().ok();
-            }
+        } else if inside && let Some(v) = section_key(t, "PacketSendRate") {
+            return v.parse().ok();
         }
     }
     None
@@ -258,10 +256,8 @@ pub fn stats_port(text: &str) -> Option<u16> {
         let t = line.trim();
         if t.starts_with('[') {
             inside = is_section(t, INI_SECTION);
-        } else if inside {
-            if let Some(v) = section_key(t, "Port") {
-                return v.parse().ok();
-            }
+        } else if inside && let Some(v) = section_key(t, "Port") {
+            return v.parse().ok();
         }
     }
     None

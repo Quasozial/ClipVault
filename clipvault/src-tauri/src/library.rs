@@ -70,20 +70,14 @@ pub fn set_trim(conn: &Connection, id: &str, trim_in: Option<f64>, trim_out: Opt
             bail!("Trim points must be zero or more seconds");
         }
     }
-    if let Some(i) = trim_in {
-        if i >= clip.duration_s {
-            bail!("The trim start is past the end of the clip");
-        }
+    if let Some(i) = trim_in && i >= clip.duration_s {
+        bail!("The trim start is past the end of the clip");
     }
-    if let Some(o) = trim_out {
-        if o > clip.duration_s + 0.05 {
-            bail!("The trim end is past the end of the clip");
-        }
+    if let Some(o) = trim_out && o > clip.duration_s + 0.05 {
+        bail!("The trim end is past the end of the clip");
     }
-    if let (Some(i), Some(o)) = (trim_in, trim_out) {
-        if i >= o {
-            bail!("The trim start must be before the trim end");
-        }
+    if let (Some(i), Some(o)) = (trim_in, trim_out) && i >= o {
+        bail!("The trim start must be before the trim end");
     }
     clips::set_trim(conn, id, trim_in, trim_out)?;
     get_clip(conn, id)
@@ -152,12 +146,8 @@ pub fn delete_clip(db: &Mutex<Connection>, id: &str) -> Result<()> {
 /// the row fail, it points at a missing file and deleting again removes it.
 pub fn delete_clip_with(db: &Mutex<Connection>, id: &str, trasher: &dyn Fn(&Path) -> Result<(), String>) -> Result<()> {
     let clip = get_clip(&crate::locks::lock(db), id)?;
-    if !is_foreign(&clip) && clip.path.exists() {
-        if let Err(e) = trasher(&clip.path) {
-            if clip.path.exists() {
-                bail!("Could not move {} to the Recycle Bin: {e}", clip.path.display());
-            }
-        }
+    if !is_foreign(&clip) && clip.path.exists() && let Err(e) = trasher(&clip.path) && clip.path.exists() {
+        bail!("Could not move {} to the Recycle Bin: {e}", clip.path.display());
     }
     {
         let conn = crate::locks::lock(db);
@@ -226,6 +216,12 @@ impl ThumbQueue {
     }
 }
 
+impl Default for ThumbQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The app-wide thumbnail queue used by the `ensure_thumbnail` command.
 pub static THUMBS: ThumbQueue = ThumbQueue::new();
 
@@ -289,7 +285,7 @@ pub fn repair_thumbnails(conn: &Connection, thumbs_dir: &Path) -> Result<usize> 
 /// never held while waiting or encoding.
 pub fn ensure_thumbnail(db: &Mutex<Connection>, ffmpeg: &Path, thumbs_dir: &Path, id: &str) -> Result<Option<String>> {
     let have = |c: &Clip| c.thumbnail_path.clone().filter(|p| usable_thumb(p, thumbs_dir));
-    let clip = get_clip(&crate::locks::lock(&db), id)?;
+    let clip = get_clip(&crate::locks::lock(db), id)?;
     if let Some(p) = have(&clip) {
         return Ok(Some(p.to_string_lossy().into_owned()));
     }
@@ -298,13 +294,13 @@ pub fn ensure_thumbnail(db: &Mutex<Connection>, ffmpeg: &Path, thumbs_dir: &Path
     }
     let _guard = THUMB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Someone queued ahead of us may have made it already.
-    let clip = get_clip(&crate::locks::lock(&db), id)?;
+    let clip = get_clip(&crate::locks::lock(db), id)?;
     if let Some(p) = have(&clip) {
         return Ok(Some(p.to_string_lossy().into_owned()));
     }
     let out = thumb_path(thumbs_dir, id);
     generate_thumb_locked(ffmpeg, &clip.path, &out, thumb_time(clip.duration_s))?;
-    clips::set_thumbnail(&crate::locks::lock(&db), id, Some(&out))?;
+    clips::set_thumbnail(&crate::locks::lock(db), id, Some(&out))?;
     Ok(Some(out.to_string_lossy().into_owned()))
 }
 
@@ -459,11 +455,12 @@ pub fn export_trimmed(
     id: &str,
     accurate: Option<Encoder>,
 ) -> Result<String> {
-    let orig = get_clip(&crate::locks::lock(&db), id)?;
+    let orig = get_clip(&crate::locks::lock(db), id)?;
     let (t_in, t_out) = match (orig.trim_in, orig.trim_out) {
         (None, None) => bail!("Set a trim range first"),
         (i, o) => (i.unwrap_or(0.0), o.unwrap_or(orig.duration_s)),
     };
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // also rejects NaN, which `t_out <= t_in` would let through
     if !(t_out > t_in) {
         bail!("The trim start must be before the trim end");
     }
@@ -525,7 +522,7 @@ pub fn export_trimmed(
             .map(|m| Marker { t_s: m.t_s - t_in, kind: m.kind, label: m.label.clone() })
             .collect(),
     };
-    if let Err(e) = clips::insert(&crate::locks::lock(&db), &new_clip) {
+    if let Err(e) = clips::insert(&crate::locks::lock(db), &new_clip) {
         let _ = std::fs::remove_file(&final_path);
         if let Some(t) = &new_clip.thumbnail_path {
             let _ = std::fs::remove_file(t);
@@ -1284,11 +1281,13 @@ mod tests {
         assert!(bad(&|s| s.buffer_dir = PathBuf::from("buffer")).contains("full path"));
         assert!(bad(&|s| s.buffer_dir = PathBuf::from(r"\buffer")).contains("full path"));
         assert!(bad(&|s| s.buffer_dir = PathBuf::from(r"C:buffer")).contains("full path"));
-        let mut s = Settings::default();
-        s.fps = 30;
-        s.save_length_s = 5;
-        s.max_save_length_s = 600;
-        s.bitrate_kbps = 2000;
+        let s = Settings {
+            fps: 30,
+            save_length_s: 5,
+            max_save_length_s: 600,
+            bitrate_kbps: 2000,
+            ..Default::default()
+        };
         assert!(validate_settings(&s).is_ok());
     }
 
@@ -1392,8 +1391,7 @@ mod tests {
 
     #[test]
     fn asset_scope_entries_are_non_recursive() {
-        let mut s = Settings::default();
-        s.capture_dir = PathBuf::from(r"E:\GameClips");
+        let s = Settings { capture_dir: PathBuf::from(r"E:\GameClips"), ..Default::default() };
         let e = asset_scope_entries(
             &s,
             Path::new(r"C:\data\thumbs"),
@@ -1406,8 +1404,7 @@ mod tests {
 
     #[test]
     fn asset_dirs_are_distinct_parents() {
-        let mut s = Settings::default();
-        s.capture_dir = PathBuf::from(r"E:\GameClips");
+        let s = Settings { capture_dir: PathBuf::from(r"E:\GameClips"), ..Default::default() };
         let mut a = clip("a", "t", "g", &[], "2026-11-01T10:00:00+01:00");
         a.path = PathBuf::from(r"E:\GameClips\a.mp4");
         let mut b = clip("b", "t", "g", &[], "2026-11-01T10:00:00+01:00");

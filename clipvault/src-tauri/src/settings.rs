@@ -279,10 +279,8 @@ impl Settings {
         // Keep the previous file if it is good: load_or_reset falls back to it.
         let previous_ok =
             std::fs::read_to_string(path).is_ok_and(|t| serde_json::from_str::<Settings>(&t).is_ok());
-        if previous_ok {
-            if let Err(e) = std::fs::copy(path, Self::backup_path(path)) {
-                tracing::warn!("settings backup not written: {e}");
-            }
+        if previous_ok && let Err(e) = std::fs::copy(path, Self::backup_path(path)) {
+            tracing::warn!("settings backup not written: {e}");
         }
         std::fs::rename(&tmp, path)?;
         Ok(())
@@ -297,11 +295,13 @@ mod tests {
     fn settings_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("settings.json");
-        let mut s = Settings::default();
-        s.fps = 30;
-        s.encoder = Encoder::HevcNvenc;
-        s.mic_device = Some("Mic".into());
-        s.laugh_threshold_dbfs = -17.5;
+        let s = Settings {
+            fps: 30,
+            encoder: Encoder::HevcNvenc,
+            mic_device: Some("Mic".into()),
+            laugh_threshold_dbfs: -17.5,
+            ..Default::default()
+        };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p).unwrap(), s);
     }
@@ -343,8 +343,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("settings.json");
         let bak = dir.path().join("settings.json.bak");
-        let mut first = Settings::default();
-        first.fps = 30;
+        let first = Settings { fps: 30, ..Default::default() };
         first.save(&p).unwrap();
         let mut second = first.clone();
         second.fps = 120;
@@ -366,8 +365,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("settings.json");
         assert_eq!(Settings::load_or_reset(&p), (Settings::default(), None));
-        let mut s = Settings::default();
-        s.fps = 30;
+        let s = Settings { fps: 30, ..Default::default() };
         s.save(&p).unwrap();
         assert_eq!(Settings::load_or_reset(&p), (s, None));
     }
@@ -413,16 +411,13 @@ mod tests {
 
     #[test]
     fn segments_live_in_a_dedicated_subfolder() {
-        let mut s = Settings::default();
-        s.buffer_dir = PathBuf::from(r"E:\Stuff");
+        let s = Settings { buffer_dir: PathBuf::from(r"E:\Stuff"), ..Default::default() };
         assert_eq!(s.segment_dir(), PathBuf::from(r"E:\Stuff\ClipVault-buffer"));
     }
 
     #[test]
     fn save_length_clamped_to_max() {
-        let mut s = Settings::default();
-        s.save_length_s = 300;
-        s.max_save_length_s = 120;
+        let mut s = Settings { save_length_s: 300, max_save_length_s: 120, ..Default::default() };
         assert_eq!(s.effective_save_length_s(), 120);
         s.save_length_s = 45;
         assert_eq!(s.effective_save_length_s(), 45);

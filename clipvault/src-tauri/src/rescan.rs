@@ -59,12 +59,8 @@ pub fn parse_video_stream(stderr: &str) -> (u32, u32, u32, bool) {
             fps = f.trim().parse::<f64>().map(|f| f.round() as u32).unwrap_or(0);
         }
         let dims = p.split_whitespace().next().unwrap_or("");
-        if let Some((a, b)) = dims.split_once('x') {
-            if let (Ok(a), Ok(b)) = (a.parse(), b.parse()) {
-                if w == 0 {
-                    (w, h) = (a, b);
-                }
-            }
+        if let Some((a, b)) = dims.split_once('x') && let (Ok(a), Ok(b)) = (a.parse(), b.parse()) && w == 0 {
+            (w, h) = (a, b);
         }
     }
     (w, h, fps, av1)
@@ -98,10 +94,8 @@ pub fn rescan(
         if !meta.is_file() {
             continue;
         }
-        if let (Some(since), Ok(modified)) = (since, meta.modified()) {
-            if modified <= since {
-                continue;
-            }
+        if let (Some(since), Ok(modified)) = (since, meta.modified()) && modified <= since {
+            continue;
         }
         let Some(stderr) = crate::ffmpeg_proc::describe(ffmpeg, &path, PROBE_TIMEOUT) else { continue };
         let Some(info) = parse_media_info(&stderr) else {

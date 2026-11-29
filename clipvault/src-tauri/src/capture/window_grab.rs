@@ -571,12 +571,12 @@ mod tests {
     #[test] fn letterbox_ultrawide() { assert_eq!(letterbox(3440, 1440, 1920, 1080), Rect { x: 0, y: 138, w: 1920, h: 804 }); }
     #[test] fn letterbox_4_3() { assert_eq!(letterbox(1600, 1200, 1920, 1080), Rect { x: 240, y: 0, w: 1440, h: 1080 }); }
     #[test] fn letterbox_portrait() { assert_eq!(letterbox(1080, 1920, 1920, 1080), Rect { x: 656, y: 0, w: 608, h: 1080 }); }
-    #[test] fn letterbox_tiny_source() { let r = letterbox(1, 1, 1920, 1080); assert!(r.w >= 2 && r.h >= 2 && r.x % 2 == 0 && r.y % 2 == 0); }
+    #[test] fn letterbox_tiny_source() { let r = letterbox(1, 1, 1920, 1080); assert!(r.w >= 2 && r.h >= 2 && r.x.is_multiple_of(2) && r.y.is_multiple_of(2)); }
     #[test] fn letterbox_never_exceeds_output() {
         for (w, h) in [(1281, 721), (1366, 768), (2559, 1079), (7, 3000)] {
             let r = letterbox(w, h, 1920, 1080);
             assert!(r.x + r.w <= 1920 && r.y + r.h <= 1080, "{w}x{h}: {r:?}");
-            assert!(r.w % 2 == 0 && r.h % 2 == 0 && r.x % 2 == 0 && r.y % 2 == 0, "{w}x{h}: {r:?}");
+            assert!(r.w.is_multiple_of(2) && r.h.is_multiple_of(2) && r.x.is_multiple_of(2) && r.y.is_multiple_of(2), "{w}x{h}: {r:?}");
         }
     }
     #[test] fn client_crop_windowed() {

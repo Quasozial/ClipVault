@@ -435,10 +435,8 @@ fn wipe_buffer_dir(dir: &Path) -> std::io::Result<()> {
         if !entry.file_type()?.is_file() {
             continue;
         }
-        if is_own_buffer_file(&entry.file_name().to_string_lossy()) {
-            if let Err(e) = std::fs::remove_file(entry.path()) {
-                tracing::warn!("could not remove {:?}: {e}", entry.path());
-            }
+        if is_own_buffer_file(&entry.file_name().to_string_lossy()) && let Err(e) = std::fs::remove_file(entry.path()) {
+            tracing::warn!("could not remove {:?}: {e}", entry.path());
         }
     }
     Ok(())
@@ -541,10 +539,8 @@ fn spawn_ffmpeg(ffmpeg: &Path, spec: &CaptureSpec) -> std::io::Result<Child> {
     let child = cmd.spawn()?;
     // Dies with ClipVault even on a crash or force-kill (see capture::job).
     #[cfg(windows)]
-    if let Some(h) = child.raw_handle() {
-        if let Err(e) = crate::capture::job::assign(h) {
-            tracing::warn!("FFmpeg not in kill-on-close job: {e}");
-        }
+    if let Some(h) = child.raw_handle() && let Err(e) = crate::capture::job::assign(h) {
+        tracing::warn!("FFmpeg not in kill-on-close job: {e}");
     }
     Ok(child)
 }
@@ -1327,10 +1323,10 @@ mod tests {
         sup.inner.panic_for_test.store(true, Ordering::SeqCst);
         let failing = tokio::time::timeout(s(5), async {
             loop {
-                if let Health::Failing { reason } = next(&mut rx).await {
-                    if reason == SUPERVISION_PANIC_REASON {
-                        return;
-                    }
+                if let Health::Failing { reason } = next(&mut rx).await
+                    && reason == SUPERVISION_PANIC_REASON
+                {
+                    return;
                 }
             }
         })

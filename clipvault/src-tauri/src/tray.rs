@@ -111,8 +111,7 @@ pub fn build(app: &AppHandle, core: Arc<AppCore>) -> tauri::Result<()> {
 /// any tray call (those block on the main thread when called from elsewhere).
 fn handles(app: &AppHandle) -> Option<Tray> {
     let h = app.try_state::<TrayHandle>()?;
-    let t = crate::locks::lock(&h.0).clone();
-    t
+    crate::locks::lock(&h.0).clone()
 }
 
 /// Non-blocking from any thread: the update is queued to the main thread,
