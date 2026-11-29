@@ -143,13 +143,38 @@ fn stamp(p: &Path) -> (u64, u64) {
     (len, mtime)
 }
 
+/// One extraction per clip at a time: a second caller waits and then finds
+/// the cache the first one wrote, instead of FFmpeg writing the same files twice.
+static CLIP_LOCKS: crate::locks::KeyedLocks = crate::locks::KeyedLocks::new();
+
+/// Temp files deleted on drop (those already renamed into place are gone).
+struct Staged(Vec<PathBuf>);
+
+impl Staged {
+    fn add(&mut self, final_path: &Path) -> PathBuf {
+        let p = crate::thumbs::temp_sibling(final_path);
+        self.0.push(p.clone());
+        p
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 /// Audio tracks of `video` (clip `id`), extracting them into `cache_dir` on first use.
-/// Blocking; call from `spawn_blocking`.
+/// Files are written under temp names and renamed into place, the metadata
+/// (which makes the cache valid) last. Blocking; call from `spawn_blocking`.
 pub fn audio_tracks(ffmpeg: &Path, video: &Path, cache_dir: &Path, id: &str) -> Result<Vec<AudioTrack>> {
     if !video.is_file() {
         return Err(anyhow!("clip file not found: {}", video.display()));
     }
     let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let _clip_lock = CLIP_LOCKS.lock(&safe);
     let meta_path = cache_dir.join(format!("{safe}.audio.json"));
     let (source_len, source_mtime) = stamp(video);
     if let Ok(bytes) = std::fs::read(&meta_path) {
@@ -178,20 +203,28 @@ pub fn audio_tracks(ffmpeg: &Path, video: &Path, cache_dir: &Path, id: &str) -> 
     // One pass: per track an m4a (stream copy) and a mono 8 kHz raw envelope source.
     let m4a = |n: usize| cache_dir.join(format!("{safe}.a{n}.m4a"));
     let raw = |n: usize| cache_dir.join(format!("{safe}.a{n}.f32"));
+    let mut staged = Staged(Vec::new());
+    let tmp_m4a: Vec<PathBuf> = (0..titles.len()).map(|n| staged.add(&m4a(n))).collect();
+    let tmp_raw: Vec<PathBuf> = (0..titles.len()).map(|n| staged.add(&raw(n))).collect();
     let mut args: Vec<OsString> = ["-y", "-hide_banner", "-loglevel", "error", "-i"].map(OsString::from).into();
     args.push(video.into());
     for n in 0..titles.len() {
         args.extend(["-map", &format!("0:a:{n}"), "-vn", "-c:a", "copy", "-f", "mp4"].map(OsString::from));
-        args.push(m4a(n).into());
+        args.push(tmp_m4a[n].clone().into());
         args.extend(["-map", &format!("0:a:{n}"), "-vn", "-ac", "1", "-ar", &ENVELOPE_RATE.to_string(), "-f", "f32le"].map(OsString::from));
-        args.push(raw(n).into());
+        args.push(tmp_raw[n].clone().into());
     }
     run(ffmpeg, &args, "audio extraction")?;
 
+    // The old metadata goes first: it must never vouch for half-replaced tracks.
+    let _ = std::fs::remove_file(&meta_path);
+    for n in 0..titles.len() {
+        std::fs::rename(&tmp_m4a[n], m4a(n)).with_context(|| format!("storing {}", m4a(n).display()))?;
+    }
     let mut tracks = Vec::with_capacity(titles.len());
     for (n, title) in titles.iter().enumerate() {
-        let bytes = std::fs::read(raw(n)).with_context(|| format!("reading {}", raw(n).display()))?;
-        let _ = std::fs::remove_file(raw(n));
+        let bytes = std::fs::read(&tmp_raw[n]).with_context(|| format!("reading {}", tmp_raw[n].display()))?;
+        let _ = std::fs::remove_file(&tmp_raw[n]);
         let samples: Vec<f32> =
             bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         let (label, kind) = classify(title, n, titles.len());
@@ -208,9 +241,11 @@ pub fn audio_tracks(ffmpeg: &Path, video: &Path, cache_dir: &Path, id: &str) -> 
     tracks.sort_by_key(|t| (display_order(&t.kind), t.index));
 
     let meta = CacheMeta { version: CACHE_VERSION, source_len, source_mtime, tracks: tracks.clone() };
-    if let Err(e) = std::fs::write(&meta_path, serde_json::to_vec(&meta)?) {
+    let tmp_meta = staged.add(&meta_path);
+    if let Err(e) = std::fs::write(&tmp_meta, serde_json::to_vec(&meta)?).and_then(|_| std::fs::rename(&tmp_meta, &meta_path)) {
         tracing::warn!("audio cache: writing {}: {e}", meta_path.display());
     }
+    drop(staged);
     let evicted = evict(cache_dir, &safe, CACHE_MAX_BYTES);
     if evicted > 0 {
         tracing::info!("audio cache: evicted tracks of {evicted} clip(s)");

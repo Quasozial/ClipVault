@@ -32,6 +32,46 @@ pub fn wait_timeout<'a, T>(
         .0
 }
 
+/// One lock per string key (e.g. a clip id): holders of the same key run one
+/// at a time, different keys never wait on each other.
+pub struct KeyedLocks {
+    busy: Mutex<Vec<String>>,
+    freed: Condvar,
+}
+
+/// Held key of a [`KeyedLocks`]; released on drop (also when unwinding).
+pub struct KeyedGuard<'a> {
+    locks: &'a KeyedLocks,
+    key: String,
+}
+
+impl KeyedLocks {
+    pub const fn new() -> Self {
+        KeyedLocks { busy: Mutex::new(Vec::new()), freed: Condvar::new() }
+    }
+
+    /// Blocks until no one else holds `key`, then holds it.
+    pub fn lock(&self, key: &str) -> KeyedGuard<'_> {
+        let mut busy = lock(&self.busy);
+        while busy.iter().any(|k| k == key) {
+            busy = self.freed.wait(busy).unwrap_or_else(PoisonError::into_inner);
+        }
+        busy.push(key.to_string());
+        KeyedGuard { locks: self, key: key.to_string() }
+    }
+}
+
+impl Drop for KeyedGuard<'_> {
+    fn drop(&mut self) {
+        let mut busy = lock(&self.locks.busy);
+        if let Some(i) = busy.iter().position(|k| *k == self.key) {
+            busy.swap_remove(i);
+        }
+        drop(busy);
+        self.locks.freed.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,6 +93,27 @@ mod tests {
         *lock(&m) += 1;
         *write(&l) += 1;
         assert_eq!((*lock(&m), *read(&l)), (2, 3));
+    }
+
+    #[test]
+    fn keyed_locks_serialize_same_key_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOCKS: KeyedLocks = KeyedLocks::new();
+        let (inside, max) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let _g = LOCKS.lock("a");
+                    let n = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                    max.fetch_max(n, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(10));
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(max.load(Ordering::SeqCst), 1, "same key never held twice");
+        let _a = LOCKS.lock("a");
+        let _b = LOCKS.lock("b"); // a different key does not wait
     }
 
     #[test]
