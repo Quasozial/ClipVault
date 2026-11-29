@@ -140,26 +140,36 @@ pub fn is_foreign(clip: &Clip) -> bool {
 
 /// Moves the clip file to the Recycle Bin and removes the row and thumbnail.
 /// An imported Moments clip only leaves the library; its file stays put.
-pub fn delete_clip(conn: &Connection, id: &str) -> Result<()> {
-    delete_clip_with(conn, id, &|p| trash::delete(p).map_err(|e| e.to_string()))
+pub fn delete_clip(db: &Mutex<Connection>, id: &str) -> Result<()> {
+    delete_clip_with(db, id, &|p| trash::delete(p).map_err(|e| e.to_string()))
 }
 
 /// [`delete_clip`] with the trash operation injected. A file that is already
-/// gone still removes the row; any other trash failure keeps the row. The row
-/// is deleted first inside a transaction that only commits once the file is in
-/// the Recycle Bin, so file and row never disagree.
-pub fn delete_clip_with(conn: &Connection, id: &str, trasher: &dyn Fn(&Path) -> Result<(), String>) -> Result<()> {
-    let clip = get_clip(conn, id)?;
-    let tx = conn.unchecked_transaction()?;
-    clips::delete_rows(&tx, id).context("Could not remove the clip from the library")?;
+/// gone still removes the row; any other trash failure keeps the row. The file
+/// goes to the Recycle Bin first, without the DB lock held (that can take
+/// seconds), and the row is only removed afterwards in a short transaction, so
+/// a row is never removed while its file is still in place. Should removing
+/// the row fail, it points at a missing file and deleting again removes it.
+pub fn delete_clip_with(db: &Mutex<Connection>, id: &str, trasher: &dyn Fn(&Path) -> Result<(), String>) -> Result<()> {
+    let clip = get_clip(&crate::locks::lock(db), id)?;
     if !is_foreign(&clip) && clip.path.exists() {
         if let Err(e) = trasher(&clip.path) {
             if clip.path.exists() {
-                bail!("Could not move {} to the Recycle Bin: {e}", clip.path.display()); // rolls back
+                bail!("Could not move {} to the Recycle Bin: {e}", clip.path.display());
             }
         }
     }
-    tx.commit()?;
+    {
+        let conn = crate::locks::lock(db);
+        let tx = conn.unchecked_transaction()?;
+        match clips::get(&tx, id)? {
+            // Moved (relocation) while we trashed: its file is elsewhere now.
+            Some(now) if now.path != clip.path => bail!("The clip was moved while being deleted. Try again."),
+            Some(_) => clips::delete_rows(&tx, id).context("Could not remove the clip from the library")?,
+            None => {}
+        }
+        tx.commit()?;
+    }
     if let Some(t) = &clip.thumbnail_path {
         let _ = std::fs::remove_file(t);
     }
@@ -1000,11 +1010,13 @@ mod tests {
         with_path(&conn, "a", &file, None);
         conn.execute("UPDATE clips SET source = 'moments', source_id = 'm-a' WHERE id = 'a'", []).unwrap();
         let trashed = std::cell::Cell::new(false);
-        delete_clip_with(&conn, "a", &|_| {
+        let db = Mutex::new(conn);
+        delete_clip_with(&db, "a", &|_| {
             trashed.set(true);
             Ok(())
         })
         .unwrap();
+        let conn = db.into_inner().unwrap();
         assert!(!trashed.get(), "a SteelSeries file must never go to the Recycle Bin");
         assert!(file.exists());
         assert!(crate::db::clips::get(&conn, "a").unwrap().is_none());
@@ -1158,11 +1170,12 @@ mod tests {
         let thumb = std::env::temp_dir().join(format!("clipvault-test-{}.jpg", uuid::Uuid::new_v4()));
         std::fs::write(&thumb, b"jpg").unwrap();
         with_path(&conn, "a", &file, Some(&thumb));
-        delete_clip(&conn, "a").unwrap();
+        let db = Mutex::new(conn);
+        delete_clip(&db, "a").unwrap();
         assert!(!file.exists(), "file must be gone from its path (Recycle Bin)");
         assert!(!thumb.exists());
-        assert!(crate::db::clips::get(&conn, "a").unwrap().is_none());
-        assert!(delete_clip(&conn, "a").is_err()); // unknown id
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "a").unwrap().is_none());
+        assert!(delete_clip(&db, "a").is_err()); // unknown id
     }
 
     #[test]
@@ -1170,29 +1183,63 @@ mod tests {
         let conn = seeded();
         let gone = std::env::temp_dir().join(format!("clipvault-test-{}.mp4", uuid::Uuid::new_v4()));
         with_path(&conn, "b", &gone, None);
-        delete_clip_with(&conn, "b", &|_| panic!("must not trash a missing file")).unwrap();
-        assert!(crate::db::clips::get(&conn, "b").unwrap().is_none());
+        let db = Mutex::new(conn);
+        delete_clip_with(&db, "b", &|_| panic!("must not trash a missing file")).unwrap();
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "b").unwrap().is_none());
     }
 
-    /// If the row cannot be removed, the file must stay where it is: never a
-    /// library entry pointing at a file in the Recycle Bin.
+    /// The DB lock is not held while the file goes to the Recycle Bin, so other
+    /// library commands are not blocked behind a slow trash operation.
     #[test]
-    fn delete_row_failure_keeps_file() {
+    fn delete_does_not_hold_db_lock_while_trashing() {
+        let conn = seeded();
+        let file = temp_clip_file();
+        with_path(&conn, "a", &file, None);
+        let db = Mutex::new(conn);
+        delete_clip_with(&db, "a", &|p| {
+            assert!(db.try_lock().is_ok(), "DB lock held during trash");
+            std::fs::remove_file(p).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "a").unwrap().is_none());
+    }
+
+    /// The row is only removed once the file is in the Recycle Bin. If removing
+    /// the row then fails, it is left pointing at the missing file, and a second
+    /// delete removes it without touching any file.
+    #[test]
+    fn delete_row_failure_is_recoverable() {
         let conn = seeded();
         let file = temp_clip_file();
         with_path(&conn, "a", &file, None);
         conn.execute_batch("CREATE TRIGGER no_delete BEFORE DELETE ON clips BEGIN SELECT RAISE(ABORT, 'database is locked'); END;")
             .unwrap();
-        let trashed = std::cell::Cell::new(false);
-        let r = delete_clip_with(&conn, "a", &|_| {
-            trashed.set(true);
-            Ok(())
+        let db = Mutex::new(conn);
+        let r = delete_clip_with(&db, "a", &|p| std::fs::remove_file(p).map_err(|e| e.to_string()));
+        assert!(r.is_err());
+        assert!(!file.exists());
+        crate::locks::lock(&db).execute_batch("DROP TRIGGER no_delete;").unwrap();
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "a").unwrap().is_some());
+        delete_clip_with(&db, "a", &|_| panic!("must not trash a missing file")).unwrap();
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "a").unwrap().is_none());
+    }
+
+    /// A clip relocated while its old path was being trashed keeps its row.
+    #[test]
+    fn delete_keeps_row_of_clip_moved_meanwhile() {
+        let conn = seeded();
+        let file = temp_clip_file();
+        let moved = temp_clip_file();
+        with_path(&conn, "a", &file, None);
+        let db = Mutex::new(conn);
+        let r = delete_clip_with(&db, "a", &|p| {
+            with_path(&crate::locks::lock(&db), "a", &moved, None);
+            std::fs::remove_file(p).map_err(|e| e.to_string())
         });
         assert!(r.is_err());
-        assert!(!trashed.get(), "file must not be trashed when the row stays");
-        assert!(file.exists());
-        conn.execute_batch("DROP TRIGGER no_delete;").unwrap();
-        assert!(crate::db::clips::get(&conn, "a").unwrap().is_some());
+        assert!(moved.exists());
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "a").unwrap().is_some());
+        let _ = std::fs::remove_file(&moved);
     }
 
     #[test]
@@ -1200,10 +1247,11 @@ mod tests {
         let conn = seeded();
         let file = temp_clip_file();
         with_path(&conn, "c", &file, None);
-        let err = delete_clip_with(&conn, "c", &|_| Err("locked by another process".into())).unwrap_err();
+        let db = Mutex::new(conn);
+        let err = delete_clip_with(&db, "c", &|_| Err("locked by another process".into())).unwrap_err();
         assert!(err.to_string().contains("locked"), "{err}");
         assert!(file.exists());
-        assert!(crate::db::clips::get(&conn, "c").unwrap().is_some());
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "c").unwrap().is_some());
         std::fs::remove_file(file).unwrap();
     }
 
