@@ -11,6 +11,7 @@ import {
   type HotkeyAction,
   type HotkeyError,
   type MovePreview,
+  type AutoSave,
   type Cs2GsiInfo,
   type RlStatsInfo,
   type RunningProcess,
@@ -34,6 +35,7 @@ import {
   withLength,
   type Quality,
 } from "../lib/clipStorage";
+import { clampAutoSave, enableAutoSave } from "../lib/autoSave";
 import { cs2InstallLabel, cs2ListenerText, cs2StatusText } from "../lib/cs2";
 import { formatBytes } from "../lib/format";
 import { settingsOpenSync } from "../lib/settingsOpen";
@@ -52,6 +54,7 @@ const SECTIONS = [
   ["games", "Games"],
   ["rocket-league", "Rocket League"],
   ["cs2", "Counter-Strike 2"],
+  ["auto-save", "Auto-save"],
   ["general", "General"],
   ["import", "Import"],
 ] as const;
@@ -500,6 +503,82 @@ function RocketLeagueSection() {
         </p>
         <p>A backup copy is kept next to it. Restart Rocket League afterwards for the change to take effect.</p>
       </ConfirmDialog>
+    </Section>
+  );
+}
+
+// ----- auto-save -----
+
+function AutoSaveSection({ value, onChange }: { value: AutoSave; onChange(next: AutoSave): void }) {
+  const set = <K extends keyof AutoSave>(k: K, v: AutoSave[K]) => onChange({ ...value, [k]: v });
+  const off = !value.enabled;
+  const check = (k: "cs2_kill" | "cs2_multikill" | "cs2_round_win" | "rl_goal" | "laugh" | "manual", label: ReactNode) => (
+    <label className="check">
+      <input type="checkbox" checked={value[k]} disabled={off} onChange={(e) => set(k, e.target.checked)} />
+      <span>{label}</span>
+    </label>
+  );
+  return (
+    <Section
+      id="auto-save"
+      title="Auto-save"
+      intro={'Saves a clip on its own when one of these happens. Only while a game is being recorded. Auto-saved clips get the tag "auto".'}
+    >
+      <Row label="Save clips automatically on events">
+        <Toggle
+          checked={value.enabled}
+          onChange={(v) => onChange(v ? enableAutoSave(value) : { ...value, enabled: false })}
+          label={value.enabled ? "On" : "Off"}
+        />
+      </Row>
+      <Row label="Counter-Strike 2" hint="Kills in one round end up in one clip, saved after the round ends.">
+        <div className="autosave-checks">
+          {check("cs2_kill", "Every kill")}
+          {check(
+            "cs2_multikill",
+            <>
+              Multi-kill of{" "}
+              <input
+                type="number"
+                className="autosave-num"
+                aria-label="Kills for a multi-kill"
+                min={2}
+                max={5}
+                disabled={off || !value.cs2_multikill}
+                value={value.cs2_multikill_min}
+                onChange={(e) => set("cs2_multikill_min", Number(e.target.value))}
+                onBlur={() => onChange(clampAutoSave(value))}
+              />{" "}
+              or more in a round
+            </>,
+          )}
+          {check("cs2_round_win", "Round win")}
+        </div>
+      </Row>
+      <Row label="Rocket League">
+        <div className="autosave-checks">{check("rl_goal", "Goal")}</div>
+      </Row>
+      <Row label="Other">
+        <div className="autosave-checks">
+          {check("laugh", "Laugh")}
+          {check("manual", "Manual marker (hotkey)")}
+        </div>
+      </Row>
+      <Row label="Wait after the last event" hint="2 to 30 seconds, so what happens next is in the clip too." htmlFor="as-wait">
+        <div className="with-unit">
+          <input
+            id="as-wait"
+            type="number"
+            min={2}
+            max={30}
+            disabled={off}
+            value={value.wait_s}
+            onChange={(e) => set("wait_s", Number(e.target.value))}
+            onBlur={() => onChange(clampAutoSave(value))}
+          />
+          <span>s</span>
+        </div>
+      </Row>
     </Section>
   );
 }
@@ -1041,6 +1120,7 @@ export function Settings({ section }: { section?: string }) {
         <GamesSection />
         <RocketLeagueSection />
         <Cs2Section />
+        <AutoSaveSection value={draft.auto_save} onChange={(v) => set("auto_save", v)} />
 
         <Section id="general" title="General">
           <Row label="Start with Windows" hint="Starts in the tray when you sign in.">

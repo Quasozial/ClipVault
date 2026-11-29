@@ -202,7 +202,8 @@ export function createMockBackend(): Backend {
   };
   let cs2: Cs2GsiInfo = {
     status: "not_installed",
-    cfg_path: "C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg\gamestate_integration_clipvault.cfg",
+    cfg_path:
+      "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\csgo\\cfg\\gamestate_integration_clipvault.cfg",
     receiving: false,
     note: null,
   };

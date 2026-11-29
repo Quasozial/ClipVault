@@ -2496,3 +2496,19 @@ select.chip-more {
 .export-failed li + li {
   margin-top: 4px;
 }
+
+/* Settings → Auto-save */
+.autosave-checks {
+  display: flex;
+  flex-direction: column;
+}
+.check input.autosave-num {
+  width: 3.5em;
+  margin: 0 2px;
+  padding: 1px 4px;
+  accent-color: auto;
+}
+.check:has(> input[type="checkbox"]:disabled) {
+  cursor: default;
+  opacity: 0.55;
+}

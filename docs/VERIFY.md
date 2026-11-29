@@ -180,6 +180,21 @@ Settings -> Game capture = **Game window (like OBS)** (default).
 - [ ] Brightness on the HDR monitor equals a "Whole monitor" clip of the same scene.
 - [ ] Switching the setting to **Whole monitor** restores the previous behaviour (monitor capture).
 
+## 11. CS2 events and auto-save
+
+Settings -> Counter-Strike 2 -> **Install integration**, confirm, then (re)start CS2.
+Settings -> Auto-save: turn on (multi-kill ≥ 3, round win, goal are pre-checked), Save changes.
+
+- [ ] The cfg exists at `...\Counter-Strike Global Offensive\game\csgo\cfg\gamestate_integration_clipvault.cfg`; Settings shows **Installed**.
+- [ ] In a match (not warmup), Settings -> Counter-Strike 2 shows **Receiving data from CS2** after Refresh.
+- [ ] A single kill saved with the hotkey has a red **Kill** marker at the kill.
+- [ ] Get 3 kills in one round: exactly **one** clip is saved about 8 s after the round ends, toast "Auto-saved: Kill (3K) …", tag **auto**, kill markers from the first kill on.
+- [ ] Die, then your team wins the round: one auto-saved clip with a **Round win** marker.
+- [ ] Press the save hotkey right after an auto-save: the hotkey clip saves normally, no extra auto clip of the same moment follows.
+- [ ] Quit CS2 a few seconds after a 3K, before the round ends: the clip is saved right away.
+- [ ] Desktop capture with Laugh ticked: laughing saves nothing.
+- [ ] Rocket League goal with Goal ticked: one auto clip ~8 s after the goal.
+
 ## Recording results
 
 Write date, build (`ClipVault_0.1.0`), PASS/FAIL per section and any logs (`%LOCALAPPDATA%\ClipVault\logs`) into your notes. If a
