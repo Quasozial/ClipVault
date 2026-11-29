@@ -205,3 +205,27 @@ pub(super) async fn levels_loop(core: Arc<AppCore>, mut rx: mpsc::Receiver<Level
         }
     }
 }
+
+/// How often a pending auto-save is checked.
+const AUTOSAVE_TICK: Duration = Duration::from_millis(500);
+
+/// Auto-save: bus signals feed the scheduler; a tick starts due saves. A save
+/// runs inline, so the next one waits for it (saves queue anyway).
+pub(super) async fn autosave_loop(core: Arc<AppCore>, mut rx: broadcast::Receiver<crate::events::Signal>) {
+    let mut tick = interval(AUTOSAVE_TICK);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            r = rx.recv() => match r {
+                Ok(s) => core.autosave_signal(&s),
+                Err(broadcast::error::RecvError::Lagged(n)) => tracing::warn!("auto-save: missed {n} events"),
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = tick.tick() => {
+                if let Some(req) = core.autosave_due(std::time::SystemTime::now()) {
+                    core.auto_save(req).await;
+                }
+            }
+        }
+    }
+}

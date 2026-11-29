@@ -158,11 +158,18 @@ impl SaveService {
         *locks::lock(&self.config) = config;
     }
 
+    /// The hotkey save: the last `save_length` up to `t_press`.
     pub async fn save(&self, t_press: SystemTime, game: &str) -> SaveOutcome {
+        let save_length = locks::lock(&self.config).save_length;
+        let from = t_press.checked_sub(save_length).unwrap_or(SystemTime::UNIX_EPOCH);
+        self.save_range(from, t_press, game).await
+    }
+
+    /// Saves the footage in `[from, to]` (auto-save picks its own window).
+    pub async fn save_range(&self, from: SystemTime, to: SystemTime, game: &str) -> SaveOutcome {
+        let t_press = to;
         if self.supervisor.health() == Health::Idle {
             // Capture stopped (the game ended): its footage may still be in the buffer.
-            let save_length = locks::lock(&self.config).save_length;
-            let from = t_press.checked_sub(save_length).unwrap_or(SystemTime::UNIX_EPOCH);
             if latest_end(&self.supervisor.segments()).is_none_or(|e| e <= from) {
                 tracing::info!("[save] {game}: not recording");
                 return SaveOutcome::NotRecording;
@@ -178,7 +185,7 @@ impl SaveService {
             }
             g.clone()
         };
-        let outcome = match self.run(t_press, game, &cfg).await {
+        let outcome = match self.run(from, t_press, game, &cfg).await {
             Ok(o) => o,
             Err(reason) => SaveOutcome::Failed { reason },
         };
@@ -196,6 +203,7 @@ impl SaveService {
 
     async fn run(
         &self,
+        from: SystemTime,
         t_press: SystemTime,
         game: &str,
         cfg: &SaveConfig,
@@ -218,7 +226,6 @@ impl SaveService {
             .map_err(|e| format!("cannot create capture folder {}: {e}", cfg.capture_dir.display()))?;
 
         // 3. Snapshot + link in one blocking step, so pruning gets no chance in between.
-        let from = t_press.checked_sub(cfg.save_length).unwrap_or(SystemTime::UNIX_EPOCH);
         let temp = TempDir(cfg.temp_root.join(format!("clipvault-save-{}", uuid::Uuid::new_v4())));
         let temp_path = temp.0.clone();
         let (has_gap, layout, linked) =
@@ -226,7 +233,8 @@ impl SaveService {
                 .await
                 .map_err(|e| format!("internal error: {e}"))??;
         if linked.is_empty() {
-            return Err(format!("no recorded video in the last {} s", cfg.save_length.as_secs()));
+            let secs = t_press.duration_since(from).unwrap_or_default().as_secs();
+            return Err(format!("no recorded video in the last {secs} s"));
         }
         // The stream-copied clip is about as big as its segments: fail now,
         // with a clear reason, rather than with a truncated file mid-concat.
@@ -303,7 +311,8 @@ impl SaveService {
                 format!("clip saved as {} but could not be added to the library: {e:#}", final_path.display())
             })?;
 
-        let short = duration_s < cfg.save_length.as_secs_f64() - SHORT_TOLERANCE_S;
+        let wanted = t_press.duration_since(from).unwrap_or_default();
+        let short = duration_s < wanted.as_secs_f64() - SHORT_TOLERANCE_S;
         Ok(SaveOutcome::Saved { clip, gap: has_gap, short })
     }
 }
@@ -751,6 +760,23 @@ mod tests {
         push_seg(&svc, now - Duration::from_secs(4), now - Duration::from_secs(2), 0);
         match svc.save(now, "G").await {
             // The fake segment file does not exist; what matters is that it was tried.
+            SaveOutcome::Failed { reason } => assert!(reason.contains("deleted before"), "{reason}"),
+            o => panic!("{o:?}"),
+        }
+    }
+
+    /// Auto-save asks for its own window: footage older than the save length
+    /// but inside `[from, to]` is used.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn save_range_uses_given_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = service(dir.path());
+        svc.supervisor.set_health_for_test(Health::Idle);
+        let now = SystemTime::now();
+        let s = Duration::from_secs;
+        push_seg(&svc, now - s(30), now - s(28), 0);
+        assert_eq!(svc.save(now, "G").await, SaveOutcome::NotRecording, "outside the 10 s save length");
+        match svc.save_range(now - s(35), now, "G").await {
             SaveOutcome::Failed { reason } => assert!(reason.contains("deleted before"), "{reason}"),
             o => panic!("{o:?}"),
         }

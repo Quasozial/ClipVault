@@ -77,6 +77,20 @@ pub fn saved_text(clip: &Clip, gap: bool, short: bool) -> String {
     t
 }
 
+/// "Auto-saved: Kill (3K) (78 s, Counter-Strike 2)" + the same suffixes as [`saved_text`].
+pub fn auto_saved_text(clip: &Clip, label: &str, gap: bool, short: bool) -> String {
+    let plain = saved_text(clip, gap, short);
+    let rest = plain.strip_prefix("Clip saved ").unwrap_or(&plain);
+    format!("Auto-saved: {label} {rest}")
+}
+
+pub fn auto_saved(ui: &dyn Ui, clip: &Clip, label: &str, gap: bool, short: bool) {
+    ui.toast(APP_TITLE, &auto_saved_text(clip, label, gap, short));
+    ui.banner(BannerKind::Saved, "Auto-saved", &format!("{label} · {}", saved_detail(clip, gap, short)));
+    ui.play(Sound::Saved);
+    ui.clip_saved(clip);
+}
+
 /// Instant acknowledgement of a save press (before the save itself runs):
 /// banner plus tick, no toast (the result brings one). `queued`: another save
 /// is still running and this one starts after it.
@@ -292,6 +306,13 @@ mod tests {
         );
         assert_eq!(saved_detail(&c, false, false), "58 s · Rocket League");
         assert_eq!(saved_detail(&clip(12.6, "Desktop"), true, true), "13 s · Desktop · started late · contains gap");
+    }
+
+    #[test]
+    fn auto_saved_text_names_the_event() {
+        let c = clip(78.2, "Counter-Strike 2");
+        assert_eq!(auto_saved_text(&c, "Kill (3K)", false, false), "Auto-saved: Kill (3K) (78 s, Counter-Strike 2)");
+        assert_eq!(auto_saved_text(&c, "Goal", true, false), "Auto-saved: Goal (78 s, Counter-Strike 2) – contains gap");
     }
 
     #[test]

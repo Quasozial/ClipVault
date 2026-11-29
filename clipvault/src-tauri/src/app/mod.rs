@@ -133,6 +133,8 @@ pub struct AppCore {
     cs2_last_post: Arc<AtomicU64>,
     /// `Settings::cs2_gsi_token`, shared live with the CS2 listener.
     cs2_token: crate::cs2_gsi::server::SharedToken,
+    /// Decides when configured events save a clip (driven by `control::autosave_loop`).
+    autosave: Mutex<crate::autosave::Scheduler>,
     cmd_tx: mpsc::UnboundedSender<Cmd>,
     cmd_rx: Mutex<Option<mpsc::UnboundedReceiver<Cmd>>>,
     level_tx: mpsc::Sender<Level>,
@@ -220,6 +222,7 @@ impl AppCore {
             settings_path,
             settings: RwLock::new(settings),
             cs2_token,
+            autosave: Mutex::new(crate::autosave::Scheduler::default()),
             db,
             bus,
             supervisor,
@@ -262,6 +265,7 @@ impl AppCore {
         rt.spawn(control::control_loop(self.clone(), procs, cmd_rx));
         rt.spawn(control::health_loop(self.clone(), self.sup_events.subscribe()));
         rt.spawn(control::levels_loop(self.clone(), level_rx));
+        rt.spawn(control::autosave_loop(self.clone(), self.bus.subscribe()));
         rt.spawn(backup_loop(self.db.clone(), self.cfg.data_dir.join("backups")));
         rt.spawn(disk_loop(self.clone()));
         {
@@ -396,6 +400,9 @@ impl AppCore {
     async fn save_as(&self, t_press: SystemTime, game: &str) -> SaveOutcome {
         let ms = t_press.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         tracing::info!("save requested: {game}, t_press={ms} ms");
+        let save_length = Duration::from_secs(self.settings().effective_save_length_s() as u64);
+        let from = t_press.checked_sub(save_length).unwrap_or(SystemTime::UNIX_EPOCH);
+        locks::lock(&self.autosave).on_manual_save(from, t_press);
         let outcome = if self.cfg.ffmpeg.is_none() {
             SaveOutcome::Failed { reason: "FFmpeg not found".into() }
         } else {
@@ -420,6 +427,69 @@ impl AppCore {
             }
         }
         outcome
+    }
+
+    /// An auto-save the scheduler asked for: the clip is tagged "auto".
+    /// No footage ⇒ only a log line (nobody pressed anything).
+    pub async fn auto_save(&self, req: crate::autosave::SaveRequest) -> SaveOutcome {
+        let game = self.game_name();
+        tracing::info!("auto-save requested: {game}, {}", req.label);
+        let outcome = if self.cfg.ffmpeg.is_none() {
+            SaveOutcome::Failed { reason: "FFmpeg not found".into() }
+        } else {
+            self.save.save_range(req.from, req.to, &game).await
+        };
+        let ui = self.ui.as_ref();
+        match &outcome {
+            SaveOutcome::Saved { clip, gap, short } => {
+                let db = self.db.clone();
+                let id = clip.id.clone();
+                let tagged = tokio::task::spawn_blocking(move || {
+                    crate::library::add_tags_many(&locks::lock(&db), &[id], &["auto".to_string()])
+                })
+                .await;
+                let clip = match tagged {
+                    Ok(Ok(mut v)) if !v.is_empty() => v.remove(0),
+                    other => {
+                        tracing::warn!("auto-save: could not tag {}: {other:?}", clip.id);
+                        clip.clone()
+                    }
+                };
+                tracing::info!("auto-save ok: {} ({:.1} s)", clip.path.display(), clip.duration_s);
+                notify::auto_saved(ui, &clip, &req.label, *gap, *short);
+                if self.settings().compress_clips {
+                    self.compressor.enqueue(&clip.id);
+                }
+            }
+            SaveOutcome::NotRecording => tracing::info!("auto-save: not recording"),
+            SaveOutcome::Failed { reason } => {
+                tracing::error!("auto-save FAILED: {reason}");
+                notify::error(ui, reason);
+            }
+        }
+        outcome
+    }
+
+    /// Feeds a bus signal to auto-save; only while a game is being captured.
+    pub(crate) fn autosave_signal(&self, s: &crate::events::Signal) {
+        if matches!(self.target(), CaptureTarget::Game { .. }) {
+            let rules = self.settings().auto_save;
+            locks::lock(&self.autosave).on_signal(s, &rules);
+        }
+    }
+
+    /// The auto-save to run now, if any. Once the game is no longer captured,
+    /// a pending one fires right away.
+    pub(crate) fn autosave_due(&self, now: SystemTime) -> Option<crate::autosave::SaveRequest> {
+        let s = self.settings();
+        let save_length = Duration::from_secs(s.effective_save_length_s() as u64);
+        let max = Duration::from_secs(s.max_save_length_s as u64);
+        let mut sched = locks::lock(&self.autosave);
+        if matches!(self.target(), CaptureTarget::Game { .. }) {
+            sched.poll(now, save_length, max)
+        } else {
+            sched.on_game_end(now, save_length, max)
+        }
     }
 
     /// Mark hotkey: a manual marker at `at` plus a short tick.
@@ -764,6 +834,93 @@ mod tests {
         assert_eq!(core.supervisor.retention(), secs(310));
         assert_eq!(locks::lock(&core.supervisor.segments()).retention(), secs(310));
         assert_eq!(core.bus.retention(), secs(310));
+    }
+
+    /// An auto-save with no footage stays quiet (it was not asked for).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_save_not_recording_is_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, ui) = test_core(dir.path());
+        let now = SystemTime::now();
+        let req = crate::autosave::SaveRequest { from: now - Duration::from_secs(30), to: now, label: "Goal".into() };
+        assert_eq!(core.auto_save(req).await, SaveOutcome::NotRecording);
+        assert!(ui.0.lock().unwrap().is_empty(), "{:?}", ui.0.lock().unwrap());
+    }
+
+    /// A failed auto-save is as loud as a failed hotkey save.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_save_failure_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, ui) = test_core(dir.path());
+        core.supervisor.set_health_for_test(Health::Restarting { reason: "test".into() });
+        let now = SystemTime::now();
+        let req = crate::autosave::SaveRequest { from: now - Duration::from_secs(30), to: now, label: "Goal".into() };
+        assert!(matches!(core.auto_save(req).await, SaveOutcome::Failed { .. }));
+        let log = ui.0.lock().unwrap().clone();
+        assert!(log.iter().any(|l| l.starts_with("toast: Clip NOT saved")), "{log:?}");
+    }
+
+    /// A hotkey save tells auto-save what it covered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hotkey_save_drops_covered_pending_auto_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _) = test_core(dir.path());
+        let mut s = core.settings();
+        s.auto_save = crate::settings::AutoSave { enabled: true, rl_goal: true, ..Default::default() };
+        core.apply_settings(s.clone()).unwrap();
+        let now = SystemTime::now();
+        let sig = crate::events::Signal { at: now - Duration::from_secs(2), trigger: Trigger::RlGoal, label: "Goal".into() };
+        locks::lock(&core.autosave).on_signal(&sig, &s.auto_save);
+        assert!(locks::lock(&core.autosave).is_pending());
+        core.save_and_notify(now).await;
+        assert!(!locks::lock(&core.autosave).is_pending());
+    }
+
+    fn goal_at(t: SystemTime) -> crate::events::Signal {
+        crate::events::Signal { at: t, trigger: Trigger::RlGoal, label: "Goal".into() }
+    }
+
+    fn enable_goal_autosave(core: &AppCore) {
+        let mut s = core.settings();
+        s.auto_save = crate::settings::AutoSave { enabled: true, rl_goal: true, ..Default::default() };
+        core.apply_settings(s).unwrap();
+    }
+
+    #[test]
+    fn autosave_ignores_signals_outside_games() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _) = test_core(dir.path());
+        enable_goal_autosave(&core);
+        *locks::write(&core.target) = CaptureTarget::Desktop;
+        let now = SystemTime::now();
+        core.autosave_signal(&goal_at(now - Duration::from_secs(20)));
+        assert_eq!(core.autosave_due(now), None);
+    }
+
+    #[test]
+    fn autosave_due_in_a_game_after_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _) = test_core(dir.path());
+        enable_goal_autosave(&core);
+        *locks::write(&core.target) = CaptureTarget::Game { name: "Rocket League".into(), pid: 1 };
+        let now = SystemTime::now();
+        core.autosave_signal(&goal_at(now - Duration::from_secs(3)));
+        assert_eq!(core.autosave_due(now), None, "8 s wait not over");
+        let req = core.autosave_due(now + Duration::from_secs(5)).expect("due");
+        assert_eq!(req.to, now + Duration::from_secs(5));
+    }
+
+    #[test]
+    fn autosave_fires_when_the_game_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _) = test_core(dir.path());
+        enable_goal_autosave(&core);
+        *locks::write(&core.target) = CaptureTarget::Game { name: "Rocket League".into(), pid: 1 };
+        let now = SystemTime::now();
+        core.autosave_signal(&goal_at(now - Duration::from_secs(1)));
+        *locks::write(&core.target) = CaptureTarget::None;
+        let req = core.autosave_due(now).expect("fires at game end");
+        assert_eq!(req.to, now);
     }
 
     /// A new CS2 token reaches a running listener without a restart.
