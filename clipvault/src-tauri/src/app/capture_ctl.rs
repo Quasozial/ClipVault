@@ -179,6 +179,19 @@ impl CaptureController {
         self.start(s).await;
     }
 
+    /// The watcher's current target, called on ticks that report no change:
+    /// takes over a new pid of the same game (relaunch within the grace,
+    /// Easy Anti-Cheat bootstrap then game) without a restart, so the monitor
+    /// checks follow the live process. Returns whether the pid changed.
+    pub fn follow_game_pid(&mut self, t: &CaptureTarget) -> bool {
+        if !same_game_new_pid(&self.target, t) {
+            return false;
+        }
+        tracing::info!("game process changed: {:?} -> {t:?}", self.target);
+        self.target = t.clone();
+        true
+    }
+
     /// Restart for a capture-relevant settings change (no-op while idle).
     pub async fn settings_changed(&mut self, s: &Settings) {
         self.force_primary.clear();
@@ -374,6 +387,14 @@ impl CaptureController {
     }
 }
 
+/// Same game (by name), different process.
+fn same_game_new_pid(current: &CaptureTarget, new: &CaptureTarget) -> bool {
+    matches!(
+        (current, new),
+        (CaptureTarget::Game { name: a, pid: p }, CaptureTarget::Game { name: b, pid: q }) if a == b && p != q
+    )
+}
+
 /// Minimum time on the primary-monitor fallback before the wanted output is
 /// tried again, so an output that is listed but cannot be opened does not
 /// flip capture back and forth every watcher tick.
@@ -469,6 +490,16 @@ mod tests {
         assert_eq!(sdr_white(false, 3000), 1.0, "level only applies with HDR on");
         assert_eq!(sdr_white(true, 3000), 3.0);
         assert_eq!(sdr_white(true, 0), 2.5);
+    }
+
+    #[test]
+    fn follows_a_new_pid_of_the_same_game_only() {
+        let rl = |pid| CaptureTarget::Game { name: "Rocket League".into(), pid };
+        assert!(same_game_new_pid(&rl(7), &rl(42)));
+        assert!(!same_game_new_pid(&rl(42), &rl(42)));
+        assert!(!same_game_new_pid(&rl(7), &CaptureTarget::Game { name: "Other".into(), pid: 42 }));
+        assert!(!same_game_new_pid(&CaptureTarget::Desktop, &rl(42)));
+        assert!(!same_game_new_pid(&rl(7), &CaptureTarget::None));
     }
 
     #[test]
