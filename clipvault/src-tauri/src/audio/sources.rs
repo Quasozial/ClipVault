@@ -206,7 +206,8 @@ impl Pacer {
         self.frames += frames;
         self.last_real = Some(now);
         if self.frames > self.due(now) {
-            let span = Duration::from_nanos(self.frames * 1_000_000_000 / SAMPLE_RATE as u64);
+            // u128 like frames_in: in u64 this overflows after ~4.45 days.
+            let span = Duration::from_nanos((self.frames as u128 * 1_000_000_000 / SAMPLE_RATE as u128) as u64);
             if let Some(a) = now.checked_sub(span) {
                 self.anchor = a;
             }
@@ -724,6 +725,17 @@ mod tests {
         // Idle for 0.5 s: silence resumes from where the source left off, no double count.
         let n = pc.silence_due(t0 + Duration::from_millis(1500));
         assert!((23_520..=24_000).contains(&n), "{n}");
+    }
+
+    #[test]
+    fn pacer_running_ahead_after_days_does_not_overflow() {
+        let t0 = Instant::now();
+        let mut pc = Pacer::new(t0);
+        // More than 4.45 days of frames: frames * 1e9 no longer fits in u64.
+        let now = t0 + Duration::from_secs(10 * 86_400);
+        let ahead = frames_in(Duration::from_secs(10 * 86_400 + 1));
+        pc.on_real(now, ahead);
+        assert!(pc.due(now).abs_diff(ahead) <= 1, "anchor follows the source: {} vs {ahead}", pc.due(now));
     }
 
     #[test]
