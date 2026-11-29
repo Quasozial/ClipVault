@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Clip, Marker } from "../api";
-import { applyView, EMPTY_FILTER, facetCounts, isFiltered, markerCount, matchesLibraryFilter, sortClips, type LibraryFilter } from "./libraryView";
+import { matchesSearch } from "./clips";
+import { applyView, derived, EMPTY_FILTER, facetCounts, isFiltered, markerCount, matchesLibraryFilter, sortClips, type LibraryFilter } from "./libraryView";
 
 let n = 0;
 const clip = (extra: Partial<Clip> = {}): Clip => ({
@@ -149,5 +150,20 @@ describe("facetCounts", () => {
   it("counts starred within the other filters", () => {
     expect(facetCounts(all, f({ game: "Rocket League" })).starred).toBe(1);
     expect(facetCounts(all, f({ game: "Valorant" })).starred).toBe(0);
+  });
+});
+
+describe("derived per-clip values", () => {
+  it("are computed once per clip object and match matchesSearch", () => {
+    const c = clip({ title: "Ceiling SHOT", tags: ["Clutch"], markers: [mk("goal", "Overtime")] });
+    expect(derived(c)).toBe(derived(c));
+    expect(derived(c).time).toBe(new Date(c.recorded_at).getTime());
+    for (const s of ["", "ceiling", "shot clutch", "overtime goal", "2026-11-20", "rocket league", "ceilingshot", "valorant", "SHOT clutch"]) {
+      expect(matchesLibraryFilter(c, f({ search: s })), s).toBe(matchesSearch(c, s));
+    }
+    // An edited clip is a new object: its values are derived afresh.
+    const renamed = { ...c, title: "Air dribble" };
+    expect(matchesLibraryFilter(renamed, f({ search: "dribble" }))).toBe(true);
+    expect(matchesLibraryFilter(c, f({ search: "dribble" }))).toBe(false);
   });
 });

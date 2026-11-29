@@ -1,5 +1,4 @@
 import type { Clip } from "../api";
-import { matchesSearch } from "./clips";
 
 /**
  * Library view model: the whole library is loaded once and searched, filtered,
@@ -36,19 +35,55 @@ export function markerCount(c: Clip): number {
   return c.markers.filter((m) => m.kind !== "saved").length;
 }
 
+/** Per-clip values the filters and sorts need, computed once per clip object. */
+interface Derived {
+  /** Every field `matchesSearch` (clips.ts) looks at, lowercased, one per line. */
+  search: string;
+  /** `recorded_at` in ms. */
+  time: number;
+  /** Lowercased tags. */
+  tags: Set<string>;
+}
+
+// Clips are replaced, never mutated, when they change, so a clip object's
+// derived values stay valid; a reloaded list brings new objects.
+const derivedCache = new WeakMap<Clip, Derived>();
+
+export function derived(c: Clip): Derived {
+  let d = derivedCache.get(c);
+  if (!d) {
+    const fields = [c.title, c.description, ...c.tags, c.game, c.recorded_at, ...c.markers.flatMap((m) => [m.label, m.kind])];
+    // A search word has no whitespace, so it can never match across the "\n".
+    d = { search: fields.join("\n").toLowerCase(), time: new Date(c.recorded_at).getTime(), tags: new Set(c.tags.map((t) => t.toLowerCase())) };
+    derivedCache.set(c, d);
+  }
+  return d;
+}
+
+let lastSearch: { text: string; words: string[] } = { text: "", words: [] };
+/** Lowercased words of the search box (the last one is reused). */
+function searchWords(text: string): string[] {
+  if (text !== lastSearch.text) lastSearch = { text, words: text.toLowerCase().split(/\s+/).filter(Boolean) };
+  return lastSearch.words;
+}
+
 /** `ignore`: leave that facet out (for counting its own chips). */
 export function matchesLibraryFilter(c: Clip, f: LibraryFilter, ignore?: Facet): boolean {
   if (ignore !== "game" && f.game && c.game !== f.game) return false;
   if (ignore !== "starred" && f.starred && !c.starred) return false;
   if (ignore !== "markers" && f.markers.length && !c.markers.some((m) => (f.markers as string[]).includes(m.kind))) return false;
   if (ignore !== "tags" && f.tags.length) {
-    const have = new Set(c.tags.map((t) => t.toLowerCase()));
+    const have = derived(c).tags;
     if (!f.tags.every((t) => have.has(t.toLowerCase()))) return false;
   }
-  return matchesSearch(c, f.search);
+  // Same result as `matchesSearch`, without lowercasing every field per call.
+  const words = searchWords(f.search);
+  if (words.length === 0) return true;
+  const text = derived(c).search;
+  return words.every((w) => text.includes(w));
 }
 
-const time = (c: Clip) => new Date(c.recorded_at).getTime();
+const time = (c: Clip) => derived(c).time;
 
 /** New array; ties in non-date sorts go newest first. */
 export function sortClips(clips: Clip[], sort: LibrarySort): Clip[] {
@@ -87,7 +122,7 @@ export function facetCounts(all: Clip[], f: LibraryFilter, topTagCount = 8): Fac
       for (const k of kinds) if (k !== "saved") markers.set(k as MarkerFacet, (markers.get(k as MarkerFacet) ?? 0) + 1);
     }
     if (matchesLibraryFilter(c, f, "tags")) {
-      for (const t of new Set(c.tags.map((t) => t.toLowerCase()))) tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
+      for (const t of derived(c).tags) tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
     }
     if (c.starred && matchesLibraryFilter(c, f, "starred")) starred++;
   }
