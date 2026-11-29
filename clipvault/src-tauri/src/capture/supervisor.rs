@@ -135,6 +135,12 @@ impl WatchdogState {
         self.failing
     }
 
+    /// The caller restarted FFmpeg on purpose (not a failure): the new
+    /// process gets its start grace, no restart is counted.
+    pub fn on_planned_restart(&mut self, now: Instant) {
+        self.process_started = now;
+    }
+
     pub fn on_tick(&mut self, now: Instant, last_segment: Option<Instant>, process_alive: bool) -> WatchdogAction {
         if self.failing && last_segment.is_some_and(|t| t > self.process_started) {
             self.failing = false;
@@ -169,6 +175,42 @@ impl WatchdogState {
         } else {
             WatchdogAction::Restart(reason)
         }
+    }
+}
+
+/// First wait before the native grabber is tried again after it could not
+/// start on an SDR desktop (recording meanwhile with ddagrab); doubles with
+/// every further failure up to [`NATIVE_RETRY_MAX`].
+pub const NATIVE_RETRY: Duration = Duration::from_secs(60);
+pub const NATIVE_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// When an SDR desktop capture whose native grabber failed to start uses the
+/// native grabber again. A failure only moves the runs until the backoff ends
+/// to ddagrab, never the rest of the capture.
+#[derive(Debug, Default)]
+pub struct NativeFallback {
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl NativeFallback {
+    /// Whether a run starting now uses the native grabber.
+    pub fn use_native(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    /// The native grabber could not start: ddagrab until the backoff ends.
+    /// Returns the backoff.
+    pub fn on_failure(&mut self, now: Instant) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let wait = NATIVE_RETRY.saturating_mul(1 << (self.failures - 1).min(10)).min(NATIVE_RETRY_MAX);
+        self.retry_at = Some(now + wait);
+        wait
+    }
+
+    /// The native grabber started: the backoff starts over.
+    pub fn on_started(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -585,6 +627,9 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
     let layout = layout_key(&spec);
     let mut ended_logs: VecDeque<PathBuf> = VecDeque::new();
     let indexed = |p: &Path| locks::lock(&inner.segments).contains(p);
+    // The native grabber's SDR white as requested; a run may fall back to ddagrab.
+    let native_white = spec.hdr_sdr_white;
+    let mut native = NativeFallback::default();
 
     loop {
         run += 1;
@@ -601,6 +646,8 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
         // Our own grabber feeds FFmpeg; its pipe must listen before FFmpeg
         // opens it. It never needs a desktop kick.
         let mut grabber: Option<HdrGrabber> = None;
+        // A ddagrab fallback holds only until its backoff ends.
+        spec.hdr_sdr_white = native_white.filter(|_| native.use_native(Instant::now()));
         if let Some(cfg) = hdr_grab_config(&spec) {
             let events = inner.events.clone();
             let notice: crate::capture::hdr_grab::Notice = Arc::new(move |m| {
@@ -617,6 +664,7 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
             let failed = match started {
                 Ok(Ok(Ok(g))) => {
                     grabber = Some(g);
+                    native.on_started();
                     None
                 }
                 Ok(Ok(Err(e))) => Some(format!("{e:#}")),
@@ -627,8 +675,13 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
                 match grab_failure(&spec, &e) {
                     GrabFailure::Ddagrab => {
                         // SDR desktop: ddagrab gives the same picture. Stay on
-                        // it for this capture rather than failing again every run.
-                        tracing::warn!("native capture could not start ({e}); recording with ddagrab");
+                        // it for a while rather than failing again every run,
+                        // then try the native grabber again.
+                        let wait = native.on_failure(Instant::now());
+                        tracing::warn!(
+                            "native capture could not start ({e}); recording with ddagrab, retrying native in {} s",
+                            wait.as_secs()
+                        );
                         spec.hdr_sdr_white = None;
                     }
                     GrabFailure::Fail(reason) => {
@@ -639,6 +692,8 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
             }
         }
         let uses_ddagrab = spec.video_source == VideoSource::Ddagrab && spec.hdr_sdr_white.is_none();
+        // Recording with ddagrab only because the native grabber failed.
+        let on_fallback = uses_ddagrab && native_white.is_some();
         let mut child = if spawn_error.is_some() {
             None
         } else {
@@ -705,6 +760,13 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
                                 KickDecision::Skip => {}
                             }
                         }
+                    }
+                    // A working ddagrab fallback whose backoff ended: end this
+                    // run on purpose so the next one tries the native grabber.
+                    if on_fallback && alive && native.use_native(now) && last_segment.is_some_and(|t| t > process_started) {
+                        tracing::info!("run {run}: retrying native capture instead of ddagrab");
+                        watchdog.on_planned_restart(now);
+                        break Health::Recording;
                     }
                     match watchdog.on_tick(now, last_segment, alive) {
                         WatchdogAction::None => {}
@@ -910,6 +972,42 @@ mod tests {
         let seg = Some(t0 + s(2));
         assert_eq!(w.on_tick(t0 + s(6), seg, true), WatchdogAction::None);
         assert!(matches!(w.on_tick(t0 + s(7), seg, true), WatchdogAction::Restart(_)));
+    }
+
+    #[test]
+    fn native_grabber_failure_falls_back_only_until_the_backoff_ends() {
+        let t0 = Instant::now();
+        let mut n = NativeFallback::default();
+        assert!(n.use_native(t0));
+        assert_eq!(n.on_failure(t0), NATIVE_RETRY);
+        assert!(!n.use_native(t0 + s(59)), "ddagrab during the backoff");
+        assert!(n.use_native(t0 + NATIVE_RETRY), "native again after it");
+        // Failing again doubles the wait, bounded.
+        let t1 = t0 + NATIVE_RETRY;
+        assert_eq!(n.on_failure(t1), NATIVE_RETRY * 2);
+        assert!(!n.use_native(t1 + NATIVE_RETRY));
+        for _ in 0..20 {
+            n.on_failure(t1);
+        }
+        assert_eq!(n.on_failure(t1), NATIVE_RETRY_MAX);
+        // A successful start resets the backoff.
+        n.on_started();
+        assert!(n.use_native(t1));
+        assert_eq!(n.on_failure(t1), NATIVE_RETRY);
+    }
+
+    #[test]
+    fn planned_restart_gets_grace_and_is_not_counted() {
+        let t0 = Instant::now();
+        let mut w = WatchdogState::new(t0);
+        let seg = Some(t0 + s(100));
+        for i in 0..10 {
+            let now = t0 + s(101 + i);
+            w.on_planned_restart(now);
+            assert_eq!(w.on_tick(now + s(4), seg, true), WatchdogAction::None, "start grace");
+        }
+        // Planned restarts did not fill the restart window: a stall restarts, not fails.
+        assert!(matches!(w.on_tick(t0 + s(120), seg, true), WatchdogAction::Restart(_)));
     }
 
     #[test]
