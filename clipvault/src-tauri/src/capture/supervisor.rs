@@ -475,6 +475,8 @@ fn unix_micros(t: SystemTime) -> i64 {
 }
 
 fn spawn_ffmpeg(ffmpeg: &Path, spec: &CaptureSpec) -> std::io::Result<Child> {
+    // The buffer folder may have been deleted since the start's wipe created it.
+    std::fs::create_dir_all(&spec.segment_dir)?;
     let log_path = spec.segment_dir.join(format!("{}ffmpeg.log", spec.segment_prefix));
     let log = std::fs::File::create(&log_path)?;
     let mut cmd = Command::new(ffmpeg);
@@ -1185,6 +1187,19 @@ mod tests {
             wallclock_origin_us: 0,
             game_window: None,
         }
+    }
+
+    /// The buffer folder deleted while capturing: the next run creates it
+    /// again instead of failing "path not found" until the app restarts.
+    #[tokio::test]
+    async fn spawn_recreates_a_deleted_buffer_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ClipVault-buffer");
+        let mut spec = test_spec(&dir);
+        spec.segment_prefix = "s1_r1_".into();
+        let err = spawn_ffmpeg(&root.path().join("no-ffmpeg.exe"), &spec).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "fails on the missing FFmpeg, not the folder");
+        assert!(dir.join("s1_r1_ffmpeg.log").is_file());
     }
 
     async fn next(rx: &mut broadcast::Receiver<SupervisorEvent>) -> Health {
