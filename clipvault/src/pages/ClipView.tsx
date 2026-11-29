@@ -11,6 +11,7 @@ import { mergeClipUpdate } from "../lib/clips";
 import { applyView, EMPTY_FILTER } from "../lib/libraryView";
 import { getLibraryOrder, navigate } from "../lib/stores";
 import { EXPORT_PRESETS, exportOptions, exportTracks, formatSpeed, frameStep, hasNoPicture, markerJump, SPEEDS, stepSpeed } from "../lib/player";
+import { shareStatusText, type CopyState } from "../lib/share";
 import { reportError, toast } from "../lib/toast";
 import { MetaSaver, metaOf, type Meta } from "../lib/metaSave";
 import { FileSwapTracker } from "../lib/fileSwap";
@@ -112,6 +113,7 @@ export function ClipView({ id }: { id: string }) {
   const [muted, setMuted] = useState<Record<string, boolean>>({});
   const [sharing, setSharing] = useState(false);
   const [shared, setShared] = useState<string | null>(null);
+  const [copyState, setCopyState] = useState<CopyState | null>(null);
   const [rate, setRate] = useState(1);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -407,12 +409,27 @@ export function ClipView({ id }: { id: string }) {
         : [{ index: 0, volume: 1 }];
     setSharing(true);
     setShared(null);
+    setCopyState(null);
+    let path: string | null = null;
     try {
-      setShared(await api.exportClip(clip.id, exportOptions(preset, list)));
+      path = await api.exportClip(clip.id, exportOptions(preset, list));
+      setShared(path);
     } catch (e) {
       reportError("Export failed", e);
     } finally {
       setSharing(false);
+    }
+    if (path) await copyShared(path);
+  };
+
+  /** Puts the export on the clipboard; a failure leaves the export usable. */
+  const copyShared = async (path: string) => {
+    setCopyState("copying");
+    try {
+      await api.copyFileToClipboard(path);
+      setCopyState("copied");
+    } catch (e) {
+      setCopyState({ error: e instanceof Error ? e.message : String(e) });
     }
   };
 
@@ -1011,12 +1028,27 @@ export function ClipView({ id }: { id: string }) {
             {sharing ? "Exporting…" : hasTrim ? "Export trim range" : "Export whole clip"}
           </button>
           {shared && (
-            <div className="export-done">
-              <code title={shared}>{fileName(shared)}</code>
-              <button type="button" className="btn btn-small" onClick={() => api.revealInFolder(shared).catch((e) => reportError("Could not open the folder", e))}>
-                Show in folder
-              </button>
-            </div>
+            <>
+              <div className="export-done">
+                <code title={shared}>{fileName(shared)}</code>
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  disabled={copyState === "copying"}
+                  onClick={() => void copyShared(shared)}
+                >
+                  Copy again
+                </button>
+                <button type="button" className="btn btn-small" onClick={() => api.revealInFolder(shared).catch((e) => reportError("Could not open the folder", e))}>
+                  Show in folder
+                </button>
+              </div>
+              {copyState && (
+                <p className={`hint copy-status${typeof copyState === "object" ? " copy-error" : ""}`} role="status">
+                  {shareStatusText(copyState)}
+                </p>
+              )}
+            </>
           )}
         </div>
 

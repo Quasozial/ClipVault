@@ -195,6 +195,16 @@ Settings -> Auto-save: turn on (multi-kill ≥ 3, round win, goal are pre-checke
 - [ ] Desktop capture with Laugh ticked: laughing saves nothing.
 - [ ] Rocket League goal with Goal ticked: one auto clip ~8 s after the goal.
 
+## 12. Share via clipboard
+
+Open a clip → Share → preset **Discord (10 MB)** → Export.
+
+- [ ] After the export the panel says "Copied – paste it in Discord with Ctrl+V".
+- [ ] Ctrl+V in a Discord DM attaches the file; after sending it plays inline.
+- [ ] Ctrl+V in an Explorer folder creates a copy; the original stays in `<clip folder>\Exports`.
+- [ ] A file name with umlauts (e.g. a game called "Überholt") pastes correctly.
+- [ ] Copy something else, then **Copy again**: the clip is back on the clipboard.
+
 ## Recording results
 
 Write date, build (`ClipVault_0.1.0`), PASS/FAIL per section and any logs (`%LOCALAPPDATA%\ClipVault\logs`) into your notes. If a

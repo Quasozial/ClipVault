@@ -2512,3 +2512,11 @@ select.chip-more {
   cursor: default;
   opacity: 0.55;
 }
+
+/* Clip view → Share: clipboard copy result */
+.copy-status {
+  margin-top: 6px;
+}
+.copy-status.copy-error {
+  color: var(--rec);
+}
