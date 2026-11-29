@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { insertClip, matchesFilter } from "./clips";
+import { insertClip, matchesFilter, mergeClipUpdate } from "./clips";
 import type { Clip } from "../api";
 
 const clip = (id: string, recorded_at: string, extra: Partial<Clip> = {}): Clip => ({
@@ -67,5 +67,27 @@ describe("matchesFilter", () => {
   it("starred filter", () => {
     expect(matchesFilter(c, { starred: true })).toBe(false);
     expect(matchesFilter({ ...c, starred: true }, { starred: true })).toBe(true);
+  });
+});
+
+describe("mergeClipUpdate", () => {
+  const old = clip("m", "2025-01-01T10:00:00Z", { title: "File name", tags: [] });
+  // Moments metadata restored in the background.
+  const restored = clip("m", "2025-01-01T10:00:00Z", {
+    title: "Ceiling shot",
+    description: "from Moments",
+    tags: ["Freestyle"],
+    markers: [{ t_s: 3, kind: "goal", label: "" }],
+    trim_in: 1,
+    size: 5,
+  });
+  it("takes every field when nothing is being edited", () => {
+    expect(mergeClipUpdate(old, restored, false)).toEqual(restored);
+    expect(mergeClipUpdate(null, restored, true)).toEqual(restored);
+  });
+  it("keeps the metadata being edited, takes the rest", () => {
+    const got = mergeClipUpdate(old, restored, true);
+    expect([got.title, got.description, got.tags]).toEqual(["File name", "", []]);
+    expect([got.markers, got.trim_in, got.size]).toEqual([restored.markers, 1, 5]);
   });
 });

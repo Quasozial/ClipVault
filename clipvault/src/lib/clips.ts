@@ -38,3 +38,13 @@ export function insertClip(list: Clip[], clip: Clip, sort: SortOrder): Clip[] {
   out.splice(idx < 0 ? out.length : idx, 0, clip);
   return out;
 }
+
+/**
+ * The open clip after a `clip-updated` event (compression, or Moments
+ * metadata restored in the background): every field from the event, except
+ * the metadata the user is still saving (`editing`), which stays as shown.
+ */
+export function mergeClipUpdate(old: Clip | null, update: Clip, editing: boolean): Clip {
+  if (!old || !editing) return { ...old, ...update };
+  return { ...old, ...update, title: old.title, description: old.description, tags: old.tags };
+}

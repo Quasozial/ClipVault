@@ -7,6 +7,7 @@ import { Timeline, type TimelineTrack } from "../components/Timeline";
 import { ConfirmDialog } from "../components/ui";
 import { formatBytes, formatClock, formatDuration, formatTakenAt } from "../lib/format";
 import { addTags } from "../lib/tags";
+import { mergeClipUpdate } from "../lib/clips";
 import { applyView, EMPTY_FILTER } from "../lib/libraryView";
 import { getLibraryOrder, navigate } from "../lib/stores";
 import { EXPORT_PRESETS, exportOptions, exportTracks, formatSpeed, frameStep, hasNoPicture, markerJump, SPEEDS, stepSpeed } from "../lib/player";
@@ -219,7 +220,20 @@ export function ClipView({ id }: { id: string }) {
     };
     const offClip = on("clip-updated", (c) => {
       if (c.id !== id) return;
-      setClip((old) => (old ? { ...old, size: c.size, compressed: c.compressed } : c));
+      // Also sent when Moments metadata (title, tags, markers, trim) is
+      // restored in the background. A save in flight keeps the user's text;
+      // otherwise the new metadata becomes what the next edit builds on, so
+      // it does not send the old title and tags back.
+      const editing = wanted.current !== saved.current;
+      setClip((old) => mergeClipUpdate(old, c, editing));
+      const prev = saved.current;
+      if (prev && !editing) {
+        wanted.current = saved.current = metaOf(c);
+        // Text typed but not yet committed stays.
+        setTitle((cur) => (cur === prev.title ? c.title : cur));
+        setDescription((cur) => (cur === prev.description ? c.description : cur));
+        setTags(c.tags);
+      }
       // The swap usually succeeds while the player still has the file open
       // (no `swapping` stage): the old element would read the new file with
       // the old one's layout and fail.
