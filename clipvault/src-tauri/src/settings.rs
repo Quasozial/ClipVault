@@ -181,7 +181,8 @@ impl Settings {
     }
 
     /// Like [`Settings::load`], but never fails: a file that cannot be parsed is
-    /// renamed to `settings.json.corrupt-<unix ts>` and defaults are used. The
+    /// renamed to `settings.json.corrupt-<unix ts>` and the backup kept by
+    /// [`Settings::save`] (`settings.json.bak`) is used, else defaults. The
     /// second value is a user-facing notice when that happened (or the file
     /// could not be read at all).
     pub fn load_or_reset(path: &Path) -> (Settings, Option<String>) {
@@ -189,6 +190,10 @@ impl Settings {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), None),
             Err(e) => {
+                if let Some(s) = Self::load_backup(path) {
+                    tracing::error!("reading settings {}: {e}; using the backup", path.display());
+                    return (s, Some(format!("Settings could not be read ({e}); restored from backup")));
+                }
                 tracing::error!("reading settings {}: {e}; using defaults", path.display());
                 return (Settings::default(), Some(format!("Settings could not be read ({e}); using defaults")));
             }
@@ -206,7 +211,28 @@ impl Settings {
                     Ok(()) => tracing::error!("settings {} corrupt ({e}); moved to {}", path.display(), moved.display()),
                     Err(re) => tracing::error!("settings {} corrupt ({e}); could not move it: {re}", path.display()),
                 }
+                if let Some(s) = Self::load_backup(path) {
+                    tracing::info!("settings restored from backup");
+                    return (s, Some("Settings were restored from backup (file was corrupt)".into()));
+                }
                 (Settings::default(), Some("Settings were reset (file was corrupt)".into()))
+            }
+        }
+    }
+
+    /// Copy of the last good settings file, kept by [`Settings::save`].
+    fn backup_path(path: &Path) -> PathBuf {
+        path.with_extension("json.bak")
+    }
+
+    fn load_backup(path: &Path) -> Option<Settings> {
+        let bak = Self::backup_path(path);
+        let text = std::fs::read_to_string(&bak).ok()?;
+        match serde_json::from_str(&text) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!("settings backup {} unusable: {e}", bak.display());
+                None
             }
         }
     }
@@ -243,7 +269,21 @@ impl Settings {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec_pretty(self)?)?;
+            // On disk before the rename, or a crash can leave an empty file.
+            f.sync_all()?;
+        }
+        // Keep the previous file if it is good: load_or_reset falls back to it.
+        let previous_ok =
+            std::fs::read_to_string(path).is_ok_and(|t| serde_json::from_str::<Settings>(&t).is_ok());
+        if previous_ok {
+            if let Err(e) = std::fs::copy(path, Self::backup_path(path)) {
+                tracing::warn!("settings backup not written: {e}");
+            }
+        }
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
@@ -296,6 +336,29 @@ mod tests {
         assert_eq!(moved.len(), 1);
         assert!(moved[0].starts_with("settings.json.corrupt-"), "{moved:?}");
         assert_eq!(std::fs::read_to_string(dir.path().join(&moved[0])).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn corrupt_settings_fall_back_to_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        let bak = dir.path().join("settings.json.bak");
+        let mut first = Settings::default();
+        first.fps = 30;
+        first.save(&p).unwrap();
+        let mut second = first.clone();
+        second.fps = 120;
+        second.save(&p).unwrap();
+        assert_eq!(Settings::load(&bak).unwrap(), first);
+        std::fs::write(&p, "{ not json").unwrap();
+        let (s, notice) = Settings::load_or_reset(&p);
+        assert_eq!(s, first, "backup used instead of defaults");
+        assert_eq!(notice.as_deref(), Some("Settings were restored from backup (file was corrupt)"));
+        // A corrupt file is never copied over the good backup.
+        std::fs::write(&p, "{ not json").unwrap();
+        second.save(&p).unwrap();
+        assert_eq!(Settings::load(&bak).unwrap(), first);
+        assert_eq!(Settings::load(&p).unwrap(), second);
     }
 
     #[test]
