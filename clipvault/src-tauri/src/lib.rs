@@ -114,6 +114,13 @@ mod startup_tests {
         assert_eq!(autostart_action(false, Ok(true)), Some(false));
         assert_eq!(autostart_action(false, Err("x".into())), Some(false));
     }
+
+    #[test]
+    fn startup_error_names_error_and_log_folder() {
+        let t = startup_error_text("library.db is locked", std::path::Path::new(r"C:\data\logs"));
+        assert!(t.contains("library.db is locked"));
+        assert!(t.contains(r"C:\data\logs"));
+    }
 }
 
 /// The Settings page reports whether it is open (mic level meter).
@@ -225,6 +232,27 @@ fn on_hotkey(app: &AppHandle, id: u32, t_press: SystemTime) {
     }
 }
 
+/// Text of the dialog shown when the core cannot start.
+fn startup_error_text(error: &str, logs_dir: &std::path::Path) -> String {
+    format!(
+        "ClipVault could not start:\n\n{error}\n\nDetails are in the log folder:\n{}",
+        logs_dir.display()
+    )
+}
+
+/// Shows a native error dialog and exits once it is closed. Non-blocking:
+/// setup runs on the main thread, where a blocking dialog would deadlock.
+fn show_startup_error(app: &AppHandle, error: &str) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    let text = startup_error_text(error, &app::app_data_dir().join("logs"));
+    let h = app.clone();
+    app.dialog()
+        .message(text)
+        .title(APP_TITLE)
+        .kind(MessageDialogKind::Error)
+        .show(move |_| h.exit(1));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Dropped (flushed) at RunEvent::Exit: Tauri ends the process without
@@ -278,7 +306,16 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let ui = Arc::new(TauriUi { app: handle.clone() });
-            let core = AppCore::new(CoreConfig::for_app(ffmpeg), ui.clone())?;
+            let core = match AppCore::new(CoreConfig::for_app(ffmpeg), ui.clone()) {
+                Ok(core) => core,
+                Err(e) => {
+                    // An error returned from setup panics in build(): the
+                    // windowless binary would just vanish. Say why, then quit.
+                    tracing::error!("ClipVault could not start: {e:#}");
+                    show_startup_error(&handle, &format!("{e:#}"));
+                    return Ok(());
+                }
+            };
             app.manage(core.clone());
             {
                 let h = handle.clone();
