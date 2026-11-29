@@ -405,6 +405,12 @@ export function Library() {
         return;
       }
       if (f === null) return;
+      // Enter/Space/S/Delete belong to a focused button, link or checkbox
+      // (toolbar, a card's star/select button); only the grid card itself
+      // (or no control at all) acts on the focused clip.
+      const t = e.target instanceof Element ? e.target : null;
+      const control = t?.closest("button, a, input, select, textarea, summary, [role=button], [role=checkbox], [role=menuitem], [role=switch], [contenteditable=true]");
+      if (control && !control.matches("a.card[data-id]")) return;
       const id = st.visibleIds[f];
       const targets = st.selected.size ? [...st.selected] : [id];
       if (e.key === "Enter") {
