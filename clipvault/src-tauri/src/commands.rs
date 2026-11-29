@@ -7,6 +7,8 @@
 use crate::app::tauri_ui::TauriUi;
 use crate::app::AppCore;
 use crate::capture::display::DisplayInfo;
+use crate::cs2_gsi::install::{self as cs2_install, Cs2GsiInfo};
+use crate::cs2_gsi::server::CS2_GSI_PORT;
 use crate::audio::sources::AudioDevice;
 use crate::db::clips::Clip;
 use crate::db::games::Game;
@@ -460,6 +462,44 @@ pub async fn list_displays() -> Result<Vec<DisplayInfo>, String> {
 #[tauri::command]
 pub async fn list_audio_devices() -> Result<Vec<AudioDevice>, String> {
     blocking(|| Ok(crate::audio::sources::list_audio_devices())).await
+}
+
+// ----- CS2 Game State Integration -----
+
+fn cs2_info(core: &AppCore, note: Option<String>) -> anyhow::Result<Cs2GsiInfo> {
+    let games = crate::db::games::list(&crate::locks::lock(&core.db()))?;
+    let install = cs2_install::find_cs2_install(&games);
+    let token = core.settings().cs2_gsi_token;
+    Ok(Cs2GsiInfo {
+        status: cs2_install::status(install.as_deref(), CS2_GSI_PORT, &token),
+        cfg_path: install.as_deref().map(|i| cs2_install::cfg_path(i).to_string_lossy().into_owned()),
+        receiving: core.cs2_receiving(),
+        note,
+    })
+}
+
+/// `{ status: "installed"|"stale"|"not_installed"|"not_found", cfg_path, receiving, note }`
+#[tauri::command]
+pub async fn cs2_gsi_status(core: Core<'_>) -> Result<Cs2GsiInfo, String> {
+    let core = core.inner().clone();
+    blocking(move || cs2_info(&core, None)).await
+}
+
+/// Writes ClipVault's cfg into CS2's cfg folder (creating the token on first
+/// use); the UI confirms before calling. `note` asks to restart CS2.
+#[tauri::command]
+pub async fn cs2_gsi_install(core: Core<'_>) -> Result<Cs2GsiInfo, String> {
+    let core = core.inner().clone();
+    blocking(move || {
+        let games = crate::db::games::list(&crate::locks::lock(&core.db()))?;
+        let install = cs2_install::find_cs2_install(&games).context("Counter-Strike 2 was not found")?;
+        core.update_settings(|s| {
+            Ok(s.cs2_gsi_token.is_empty().then(|| Settings { cs2_gsi_token: uuid::Uuid::new_v4().simple().to_string(), ..s.clone() }))
+        })?;
+        cs2_install::install_cfg(&install, CS2_GSI_PORT, &core.settings().cs2_gsi_token)?;
+        cs2_info(&core, Some("Restart Counter-Strike 2 for the change to take effect.".into()))
+    })
+    .await
 }
 
 // ----- Rocket League Stats API -----

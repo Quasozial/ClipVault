@@ -15,7 +15,7 @@ use crate::db::games::Game;
 use crate::events::EventBus;
 use crate::game_watcher::{game_exes, CaptureTarget};
 use crate::notify::{Ui, APP_TITLE};
-use crate::cs2_gsi::{self, server::CS2_GSI_PORT};
+use crate::cs2_gsi::{self, server::{SharedToken, CS2_GSI_PORT}};
 use crate::rl_stats;
 use crate::save::{CaptureInfo, SaveService};
 use crate::settings::{Encoder, GameCapture, Settings};
@@ -80,6 +80,7 @@ pub struct CaptureController {
     /// Unix ms of the last accepted CS2 game-state post (0: none).
     cs2_last_post: Arc<AtomicU64>,
     cs2: Option<CancellationToken>,
+    cs2_token: SharedToken,
     target: CaptureTarget,
     /// Exe names of the target game (None for Desktop/None); recorded as a
     /// window when `Settings::game_capture` says so.
@@ -110,6 +111,7 @@ impl CaptureController {
         ffmpeg_found: bool,
         rl_connected: Arc<AtomicBool>,
         cs2_last_post: Arc<AtomicU64>,
+        cs2_token: SharedToken,
         encoders: Vec<Encoder>,
         hevc_playable: bool,
     ) -> Self {
@@ -126,6 +128,7 @@ impl CaptureController {
             rl: None,
             cs2_last_post,
             cs2: None,
+            cs2_token,
             target: CaptureTarget::None,
             game_exes: None,
             output_idx: None,
@@ -190,7 +193,7 @@ impl CaptureController {
             self.start_rl(games);
         }
         if is_cs2(&t, games) {
-            self.start_cs2(s);
+            self.start_cs2();
         }
         self.start(s).await;
     }
@@ -403,17 +406,14 @@ impl CaptureController {
         self.rl = Some(token);
     }
 
-    /// No token yet: the integration was never installed, CS2 posts nothing.
-    fn start_cs2(&mut self, s: &Settings) {
-        if s.cs2_gsi_token.is_empty() {
-            tracing::info!("CS2 active: game state integration not installed, no listener");
-            return;
-        }
+    /// The token is read live per post, so installing the integration while
+    /// CS2 runs needs no listener restart (only a CS2 restart).
+    fn start_cs2(&mut self) {
         let token = CancellationToken::new();
         tracing::info!("CS2 active: game state listener on 127.0.0.1:{CS2_GSI_PORT}");
         tokio::spawn(cs2_gsi::server::run_server(
             CS2_GSI_PORT,
-            s.cs2_gsi_token.clone(),
+            self.cs2_token.clone(),
             self.bus.clone(),
             token.clone(),
             self.cs2_last_post.clone(),

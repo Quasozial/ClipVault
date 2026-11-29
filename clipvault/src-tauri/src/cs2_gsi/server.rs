@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -20,6 +20,14 @@ use tokio_util::sync::CancellationToken;
 pub const CS2_GSI_PORT: u16 = 49124;
 /// Largest body accepted (full game state is a few KiB).
 pub const MAX_BODY: usize = 1024 * 1024;
+/// The auth token CS2 must send; updated live when Settings changes it.
+/// Empty: every post is ignored.
+pub type SharedToken = Arc<RwLock<String>>;
+
+pub fn shared(token: &str) -> SharedToken {
+    Arc::new(RwLock::new(token.to_owned()))
+}
+
 /// Largest request head accepted.
 pub const MAX_HEADER: usize = 16 * 1024;
 
@@ -71,7 +79,7 @@ pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
 }
 
 /// Binds [`CS2_GSI_PORT`]-style `port` and serves until `cancel`.
-pub async fn run_server(port: u16, token: String, bus: Arc<EventBus>, cancel: CancellationToken, last_post: Arc<AtomicU64>) {
+pub async fn run_server(port: u16, token: SharedToken, bus: Arc<EventBus>, cancel: CancellationToken, last_post: Arc<AtomicU64>) {
     match bind(port).await {
         Ok(l) => {
             tracing::info!("cs2_gsi: listening on 127.0.0.1:{port}");
@@ -82,9 +90,8 @@ pub async fn run_server(port: u16, token: String, bus: Arc<EventBus>, cancel: Ca
     }
 }
 
-pub async fn serve(listener: TcpListener, token: String, bus: Arc<EventBus>, cancel: CancellationToken, last_post: Arc<AtomicU64>) {
+pub async fn serve(listener: TcpListener, token: SharedToken, bus: Arc<EventBus>, cancel: CancellationToken, last_post: Arc<AtomicU64>) {
     let tracker = Arc::new(Mutex::new(Tracker::default()));
-    let token: Arc<str> = token.into();
     loop {
         let stream = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -105,7 +112,7 @@ pub async fn serve(listener: TcpListener, token: String, bus: Arc<EventBus>, can
 
 struct Conn {
     tracker: Arc<Mutex<Tracker>>,
-    token: Arc<str>,
+    token: SharedToken,
     bus: Arc<EventBus>,
     last_post: Arc<AtomicU64>,
 }
@@ -149,7 +156,8 @@ impl Conn {
             return;
         };
         let token = v.get("auth").and_then(|a| a.get("token")).and_then(Value::as_str);
-        if self.token.is_empty() || token != Some(&*self.token) {
+        let expected = locks::read(&self.token).clone();
+        if expected.is_empty() || token != Some(expected.as_str()) {
             tracing::debug!("cs2_gsi: post with a wrong token ignored");
             return;
         }
@@ -268,7 +276,7 @@ mod tests {
         assert!(addr.ip().is_loopback());
         let cancel = CancellationToken::new();
         let last_post = Arc::new(AtomicU64::new(0));
-        tokio::spawn(serve(listener, "tok".into(), bus.clone(), cancel.clone(), last_post.clone()));
+        tokio::spawn(serve(listener, shared("tok"), bus.clone(), cancel.clone(), last_post.clone()));
 
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
         for body in [gsi("tok", 0), gsi("tok", 1), gsi("wrong", 2)] {
@@ -291,7 +299,7 @@ mod tests {
         let listener = bind(0).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();
-        tokio::spawn(serve(listener, "tok".into(), bus.clone(), cancel.clone(), Arc::new(AtomicU64::new(0))));
+        tokio::spawn(serve(listener, shared("tok"), bus.clone(), cancel.clone(), Arc::new(AtomicU64::new(0))));
         let over = serde_json::json!({
             "provider": { "steamid": "1" },
             "map": { "phase": "live", "round": 2 },
@@ -318,7 +326,7 @@ mod tests {
         let listener = bind(0).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();
-        tokio::spawn(serve(listener, "tok".into(), bus, cancel.clone(), Arc::new(AtomicU64::new(0))));
+        tokio::spawn(serve(listener, shared("tok"), bus, cancel.clone(), Arc::new(AtomicU64::new(0))));
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
         s.write_all(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
         let mut buf = [0u8; 64];
@@ -341,5 +349,48 @@ mod receiving_tests {
         assert!(is_receiving(ms(990), now));
         assert!(is_receiving(ms(970), now));
         assert!(!is_receiving(ms(969), now));
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn kill_post(token: &str, k: u8) -> Vec<u8> {
+        let body = serde_json::json!({
+            "provider": { "steamid": "1" },
+            "map": { "phase": "live", "round": 2 },
+            "round": { "phase": "live" },
+            "player": { "steamid": "1", "team": "CT", "state": { "round_kills": k } },
+            "auth": { "token": token }
+        })
+        .to_string();
+        format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn server_picks_up_new_token() {
+        let bus = Arc::new(EventBus::new(Duration::from_secs(60)));
+        let token = shared("");
+        let listener = bind(0).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let last = Arc::new(AtomicU64::new(0));
+        tokio::spawn(serve(listener, token.clone(), bus.clone(), cancel.clone(), last.clone()));
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 256];
+        s.write_all(&kill_post("tok", 0)).await.unwrap();
+        let _ = s.read(&mut buf).await.unwrap();
+        assert_eq!(last.load(Ordering::SeqCst), 0, "empty token accepts nothing");
+        *token.write().unwrap() = "tok".into();
+        for k in [0, 1] {
+            s.write_all(&kill_post("tok", k)).await.unwrap();
+            let _ = s.read(&mut buf).await.unwrap();
+        }
+        assert!(last.load(Ordering::SeqCst) > 0);
+        assert_eq!(bus.between(SystemTime::UNIX_EPOCH, SystemTime::now() + Duration::from_secs(1)).len(), 1);
+        cancel.cancel();
     }
 }

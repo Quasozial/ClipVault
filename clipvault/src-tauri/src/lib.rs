@@ -402,7 +402,9 @@ pub fn run() {
             commands::move_status,
             commands::list_audio_devices,
             commands::rl_stats_status,
-            commands::rl_enable_stats
+            commands::rl_enable_stats,
+            commands::cs2_gsi_status,
+            commands::cs2_gsi_install
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

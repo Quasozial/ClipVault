@@ -18,6 +18,7 @@ import type {
   HotkeyError,
   ImportReport,
   Marker,
+  Cs2GsiInfo,
   RlStatsInfo,
   RunningProcess,
   Settings,
@@ -197,6 +198,12 @@ export function createMockBackend(): Backend {
     port: 49123,
     listener_connected: false,
     rl_install: "C:\\Program Files\\Epic Games\\rocketleague",
+    note: null,
+  };
+  let cs2: Cs2GsiInfo = {
+    status: "not_installed",
+    cfg_path: "C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg\gamestate_integration_clipvault.cfg",
+    receiving: false,
     note: null,
   };
   let health: Health = { state: "idle", reason: null, target: null };
@@ -513,6 +520,15 @@ export function createMockBackend(): Backend {
       await sleep(400);
       rl = { ...rl, status: "enabled" };
       return { ...rl, note: "Restart Rocket League for the change to take effect." };
+    },
+    cs2_gsi_status: async () => {
+      await sleep(200);
+      return { ...cs2, note: null };
+    },
+    cs2_gsi_install: async () => {
+      await sleep(400);
+      cs2 = { ...cs2, status: "installed" };
+      return { ...cs2, note: "Restart Counter-Strike 2 for the change to take effect." };
     },
   };
 

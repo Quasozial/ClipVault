@@ -11,6 +11,7 @@ import {
   type HotkeyAction,
   type HotkeyError,
   type MovePreview,
+  type Cs2GsiInfo,
   type RlStatsInfo,
   type RunningProcess,
   type Settings as SettingsT,
@@ -33,6 +34,7 @@ import {
   withLength,
   type Quality,
 } from "../lib/clipStorage";
+import { cs2InstallLabel, cs2ListenerText, cs2StatusText } from "../lib/cs2";
 import { formatBytes } from "../lib/format";
 import { settingsOpenSync } from "../lib/settingsOpen";
 import { rebaseSettings } from "../lib/settingsMerge";
@@ -49,6 +51,7 @@ const SECTIONS = [
   ["hotkeys", "Hotkeys"],
   ["games", "Games"],
   ["rocket-league", "Rocket League"],
+  ["cs2", "Counter-Strike 2"],
   ["general", "General"],
   ["import", "Import"],
 ] as const;
@@ -496,6 +499,87 @@ function RocketLeagueSection() {
           <code>{info?.ini_path ?? "DefaultStatsAPI.ini"}</code>
         </p>
         <p>A backup copy is kept next to it. Restart Rocket League afterwards for the change to take effect.</p>
+      </ConfirmDialog>
+    </Section>
+  );
+}
+
+// ----- Counter-Strike 2 -----
+
+function Cs2Section() {
+  const [info, setInfo] = useState<Cs2GsiInfo | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    api.cs2GsiStatus().then(setInfo, (e) => reportError("Could not read the Counter-Strike 2 status", e));
+  }, []);
+  useEffect(load, [load]);
+
+  const install = async () => {
+    setBusy(true);
+    try {
+      const i = await api.cs2GsiInstall();
+      setInfo(i);
+      setNote(i.note);
+      setConfirm(false);
+    } catch (e) {
+      reportError("Could not install the CS2 integration", e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const installLabel = cs2InstallLabel(info);
+  const statusClass = info?.status === "installed" ? "rl-enabled" : info?.status === "not_found" ? "rl-not_found" : "";
+
+  return (
+    <Section
+      id="cs2"
+      title="Counter-Strike 2"
+      intro="CS2's Game State Integration lets ClipVault place a marker for your kills and round wins. It needs a small file in CS2's cfg folder."
+    >
+      <dl className="rl-facts">
+        <div>
+          <dt>Game State Integration</dt>
+          <dd className={`rl-status ${statusClass}`}>{cs2StatusText(info)}</dd>
+        </div>
+        <div>
+          <dt>Listener</dt>
+          <dd>{cs2ListenerText(info)}</dd>
+        </div>
+        <div>
+          <dt>Config file</dt>
+          <dd>
+            <code>{info?.cfg_path ?? "Not found"}</code>
+          </dd>
+        </div>
+      </dl>
+      {note && <p className="notice">{note}</p>}
+      <div className="row-actions">
+        {installLabel && (
+          <button type="button" className="btn" onClick={() => setConfirm(true)}>
+            {installLabel}
+          </button>
+        )}
+        <button type="button" className="btn btn-ghost" onClick={load}>
+          Refresh
+        </button>
+      </div>
+      <ConfirmDialog
+        open={confirm}
+        title={`${installLabel ?? "Install integration"}?`}
+        confirmLabel={busy ? "Writing…" : "Write file"}
+        busy={busy}
+        onConfirm={() => void install()}
+        onCancel={() => setConfirm(false)}
+      >
+        <p>ClipVault will write this file so CS2 sends its game state to ClipVault on this PC only:</p>
+        <p>
+          <code>{info?.cfg_path ?? "gamestate_integration_clipvault.cfg"}</code>
+        </p>
+        <p>Restart Counter-Strike 2 afterwards for the change to take effect.</p>
       </ConfirmDialog>
     </Section>
   );
@@ -956,6 +1040,7 @@ export function Settings({ section }: { section?: string }) {
 
         <GamesSection />
         <RocketLeagueSection />
+        <Cs2Section />
 
         <Section id="general" title="General">
           <Row label="Start with Windows" hint="Starts in the tray when you sign in.">

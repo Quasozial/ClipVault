@@ -131,6 +131,8 @@ pub struct AppCore {
     rl_connected: Arc<AtomicBool>,
     /// Unix ms of the last accepted CS2 game-state post (0: none).
     cs2_last_post: Arc<AtomicU64>,
+    /// `Settings::cs2_gsi_token`, shared live with the CS2 listener.
+    cs2_token: crate::cs2_gsi::server::SharedToken,
     cmd_tx: mpsc::UnboundedSender<Cmd>,
     cmd_rx: Mutex<Option<mpsc::UnboundedReceiver<Cmd>>>,
     level_tx: mpsc::Sender<Level>,
@@ -212,10 +214,12 @@ impl AppCore {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (level_tx, level_rx) = mpsc::channel(64);
         tracing::info!("settings {}, library {}", settings_path.display(), db_path.display());
+        let cs2_token = crate::cs2_gsi::server::shared(&settings.cs2_gsi_token);
         Ok(Arc::new(AppCore {
             cfg,
             settings_path,
             settings: RwLock::new(settings),
+            cs2_token,
             db,
             bus,
             supervisor,
@@ -469,6 +473,9 @@ impl AppCore {
             (std::mem::replace(&mut *cur, new.clone()), new)
         };
         self.save.set_config(save_config(&self.cfg, &new));
+        if old.cs2_gsi_token != new.cs2_gsi_token {
+            *locks::write(&self.cs2_token) = new.cs2_gsi_token.clone();
+        }
         if old.max_save_length_s != new.max_save_length_s {
             // Live: a longer maximum keeps more buffer from now on (no restart,
             // no wiped buffer); a shorter one prunes at the next segment.
@@ -757,6 +764,18 @@ mod tests {
         assert_eq!(core.supervisor.retention(), secs(310));
         assert_eq!(locks::lock(&core.supervisor.segments()).retention(), secs(310));
         assert_eq!(core.bus.retention(), secs(310));
+    }
+
+    /// A new CS2 token reaches a running listener without a restart.
+    #[test]
+    fn cs2_token_follows_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _) = test_core(dir.path());
+        assert_eq!(*locks::read(&core.cs2_token), "");
+        let mut s = core.settings();
+        s.cs2_gsi_token = "abc".into();
+        core.apply_settings(s).unwrap();
+        assert_eq!(*locks::read(&core.cs2_token), "abc");
     }
 
     /// C1: a panic in the save path still ends in a loud error, and the next

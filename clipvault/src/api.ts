@@ -209,6 +209,14 @@ export interface RlStatsInfo {
   note: string | null;
 }
 
+export interface Cs2GsiInfo {
+  status: "installed" | "stale" | "not_installed" | "not_found";
+  cfg_path: string | null;
+  /** CS2 posted game state within the last 30 s. */
+  receiving: boolean;
+  note: string | null;
+}
+
 export interface Health {
   state: "idle" | "recording" | "restarting" | "failing";
   reason: string | null;
@@ -414,6 +422,8 @@ export const api = {
   // Rocket League
   rlStatsStatus: () => call<RlStatsInfo>("rl_stats_status"),
   rlEnableStats: () => call<RlStatsInfo>("rl_enable_stats"),
+  cs2GsiStatus: () => call<Cs2GsiInfo>("cs2_gsi_status"),
+  cs2GsiInstall: () => call<Cs2GsiInfo>("cs2_gsi_install"),
 };
 
 // ----- events -----
