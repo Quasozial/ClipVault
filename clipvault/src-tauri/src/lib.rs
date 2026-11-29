@@ -2,6 +2,7 @@ pub mod app;
 pub mod audio;
 pub mod autosave;
 pub mod capture;
+pub mod clipboard;
 pub mod commands;
 pub mod compress;
 pub mod cs2_gsi;
