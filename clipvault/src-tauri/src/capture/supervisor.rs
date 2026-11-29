@@ -45,8 +45,9 @@
 //!   FFmpeg's first error line and last line, and the run's log path.
 //! * When a run ends, its list CSV and any segment file that never made it
 //!   into the index (the partial segment of a killed process) are deleted
-//!   ([`clean_ended_run`]); only the newest [`KEEP_RUN_LOGS`] FFmpeg logs of a
-//!   session are kept. A watchdog failing for days therefore leaves a bounded
+//!   ([`clean_ended_run`]); only the newest [`KEEP_RUN_LOGS`] FFmpeg logs are
+//!   kept, across sessions, and a running FFmpeg's log is capped
+//!   ([`cap_log`]). A watchdog failing for days therefore leaves a bounded
 //!   number of files, not one set per retry.
 use crate::capture::args::{build_capture_args, hdr_pipe_name, layout_key, CaptureSpec, VideoSource};
 use crate::capture::hdr_grab::{HdrGrabConfig, HdrGrabber};
@@ -75,8 +76,12 @@ pub const MAX_RESTARTS_IN_WINDOW: usize = 3;
 pub const FAIL_BACKOFF: Duration = Duration::from_secs(10);
 
 const LIST_POLL: Duration = Duration::from_millis(250);
-/// FFmpeg logs of ended runs kept per session (the newest), for diagnosis.
+/// FFmpeg logs of ended runs kept (the newest, across sessions), for diagnosis.
 pub const KEEP_RUN_LOGS: usize = 10;
+/// A running FFmpeg's log is cut back to its last [`LOG_KEEP_BYTES`] once it
+/// grows past this (a process warning in a loop for hours).
+const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const LOG_KEEP_BYTES: u64 = 64 * 1024;
 const WATCHDOG_TICK: Duration = Duration::from_secs(1);
 /// `CREATE_NO_WINDOW`: no console window flashes up for FFmpeg.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -418,6 +423,34 @@ fn rotate_run_logs(logs: &mut VecDeque<PathBuf>, ended: PathBuf) {
     }
 }
 
+/// Opens the freshly created log `path` again append-only for FFmpeg's
+/// stderr: every write then lands at the end of the file, so [`cap_log`] can
+/// shorten it while FFmpeg keeps writing (no zero-filled gap).
+fn append_only(created: std::fs::File, path: &Path) -> std::io::Result<std::fs::File> {
+    drop(created);
+    std::fs::OpenOptions::new().append(true).open(path)
+}
+
+/// Cuts a log longer than `max` bytes back to a note plus its last `keep`
+/// bytes. Returns whether it did. The writer must append (see [`append_only`]).
+fn cap_log(path: &Path, max: u64, keep: u64) -> std::io::Result<bool> {
+    use std::io::Write;
+    let len = std::fs::metadata(path)?.len();
+    if len <= max {
+        return Ok(false);
+    }
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    f.seek(SeekFrom::Start(len.saturating_sub(keep)))?;
+    let mut tail = Vec::new();
+    (&mut f).take(keep).read_to_end(&mut tail)?;
+    f.set_len(0)?;
+    drop(f);
+    let mut out = std::fs::OpenOptions::new().append(true).open(path)?;
+    out.write_all(format!("[ClipVault: log passed {max} bytes; older output dropped]\n").as_bytes())?;
+    out.write_all(&tail)?;
+    Ok(true)
+}
+
 fn unix_micros(t: SystemTime) -> i64 {
     t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64)
 }
@@ -429,7 +462,7 @@ fn spawn_ffmpeg(ffmpeg: &Path, spec: &CaptureSpec) -> std::io::Result<Child> {
     cmd.args(build_capture_args(spec))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::from(log))
+        .stderr(Stdio::from(append_only(log, &log_path)?))
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -468,6 +501,9 @@ struct Inner {
     /// Expired segment files that could not be deleted yet (sharing
     /// violation); retried on every ingest, for a bounded time.
     pending_delete: Mutex<Vec<PendingDelete>>,
+    /// FFmpeg logs of ended runs, oldest first (see [`rotate_run_logs`]).
+    /// Shared by all supervision sessions, so restarts do not each keep their own.
+    ended_logs: Mutex<VecDeque<PathBuf>>,
     health: RwLock<Health>,
     events: broadcast::Sender<SupervisorEvent>,
     kill_for_test: Notify,
@@ -622,7 +658,6 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut watchdog = WatchdogState::new(Instant::now());
     let layout = layout_key(&spec);
-    let mut ended_logs: VecDeque<PathBuf> = VecDeque::new();
     let indexed = |p: &Path| locks::lock(&inner.segments).contains(p);
 
     loop {
@@ -706,6 +741,9 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
                     if inner.panic_for_test.swap(false, Ordering::SeqCst) {
                         panic!("injected supervision panic (test)");
                     }
+                    if let Ok(true) = cap_log(&log_path, LOG_MAX_BYTES, LOG_KEEP_BYTES) {
+                        tracing::warn!("run {run}: FFmpeg log over {LOG_MAX_BYTES} bytes; cut back to its end");
+                    }
                     let alive = match child.as_mut().map(|c| c.try_wait()) {
                         Some(Ok(None)) => true,
                         Some(Ok(Some(status))) => {
@@ -757,7 +795,7 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
         // Segments closed just before the process died are still indexed.
         inner.ingest(&mut tailer, run_start, &spec.segment_dir, layout);
         clean_ended_run(&spec.segment_dir, &spec.segment_prefix, &indexed);
-        rotate_run_logs(&mut ended_logs, log_path);
+        rotate_run_logs(&mut locks::lock(&inner.ended_logs), log_path);
         inner.set_health(next_health);
     }
 }
@@ -826,6 +864,7 @@ impl Supervisor {
                 retention: Mutex::new(retention),
                 segments: Arc::new(Mutex::new(SegmentIndex::new(retention))),
                 pending_delete: Mutex::new(Vec::new()),
+                ended_logs: Mutex::new(VecDeque::new()),
                 health: RwLock::new(Health::Idle),
                 events,
                 kill_for_test: Notify::new(),
@@ -1262,6 +1301,22 @@ mod tests {
 
         let ok = |_: &Path| Ok(());
         assert!(retry_deletes(vec![PendingDelete::new("c.ts".into())], t0, &ok).is_empty());
+    }
+
+    #[test]
+    fn long_log_is_cut_back_while_the_writer_keeps_appending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x_ffmpeg.log");
+        let mut w = append_only(std::fs::File::create(&path).unwrap(), &path).unwrap();
+        w.write_all(&vec![b'a'; 3000]).unwrap();
+        assert!(!cap_log(&path, 4000, 100).unwrap(), "under the cap");
+        w.write_all(&vec![b'b'; 2000]).unwrap();
+        assert!(cap_log(&path, 4000, 100).unwrap());
+        w.write_all(b"after").unwrap();
+        let s = std::fs::read_to_string(&path).unwrap();
+        assert!(s.starts_with("[ClipVault: log passed 4000 bytes"), "{s}");
+        assert!(s.ends_with(&format!("{}after", "b".repeat(100))), "tail kept, writer appends after it: {s}");
+        assert!(!s.contains('\0'), "no gap where the writer's old offset was");
     }
 
     #[test]
