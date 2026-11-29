@@ -1,12 +1,14 @@
 import { relaunch } from "@tauri-apps/plugin-process";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { formatBytes } from "../lib/format";
+import { reportError } from "../lib/toast";
 import { dismissUpdate, installUpdate, useUpdater } from "../lib/updater";
 
 /** The "new version available" popup: release notes, then download progress. */
 export function UpdateDialog() {
   const { status, open } = useUpdater();
   const ref = useRef<HTMLDialogElement>(null);
+  const [restarting, setRestarting] = useState(false);
   const show = open && status.phase !== "idle" && status.phase !== "checking";
 
   useEffect(() => {
@@ -64,8 +66,20 @@ export function UpdateDialog() {
       </div>
       <div className="dialog-actions">
         {status.phase === "error" && status.captureStopped ? (
-          <button type="button" className="btn btn-primary" onClick={() => void relaunch()} autoFocus>
-            Restart ClipVault
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={restarting}
+            onClick={() => {
+              setRestarting(true);
+              relaunch().catch((e) => {
+                setRestarting(false);
+                reportError("Could not restart ClipVault", e);
+              });
+            }}
+            autoFocus
+          >
+            {restarting ? "Restarting…" : "Restart ClipVault"}
           </button>
         ) : (
           <>
