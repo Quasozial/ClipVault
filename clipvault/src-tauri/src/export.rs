@@ -194,10 +194,7 @@ pub fn export_clip(ffmpeg: &Path, clip: &Clip, capture_dir: &Path, enc: Encoder,
     let dir = capture_dir.join("Exports");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let stem = clip.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
-    let final_path = crate::save::unique_clip_path(&dir, &format!("{stem}__{}.mp4", safe_label(&opts.label)));
-    let mut tmp = final_path.clone().into_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let (final_path, tmp) = crate::library::reserve_output(&dir, &format!("{stem}__{}.mp4", safe_label(&opts.label)))?;
 
     let result = (|| -> Result<()> {
         // A capped export that still overshoots is retried once at a lower bitrate.

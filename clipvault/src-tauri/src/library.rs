@@ -401,6 +401,30 @@ pub(crate) fn run_ffmpeg(ffmpeg: &Path, args: &[std::ffi::OsString], timeout: st
     crate::ffmpeg_proc::run_ok(ffmpeg, args, timeout, "export").map(|_| ())
 }
 
+/// Picks a free `dir\file_name` (see [`crate::save::unique_clip_path`]) and
+/// reserves it by creating its `<name>.tmp` with `create_new`, so a concurrent
+/// export or save cannot pick the same name before FFmpeg has written it.
+/// Returns `(final, tmp)`: the caller writes `tmp` and renames it to `final`,
+/// or deletes `tmp`; either way it owns both paths.
+pub(crate) fn reserve_output(dir: &Path, file_name: &str) -> Result<(PathBuf, PathBuf)> {
+    for _ in 0..100 {
+        let final_path = crate::save::unique_clip_path(dir, file_name);
+        let mut tmp = final_path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            // Someone may have renamed their file into the name meanwhile.
+            Ok(_) if final_path.exists() => {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            Ok(_) => return Ok((final_path, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", tmp.display())),
+        }
+    }
+    bail!("Could not find a free file name in {}", dir.display())
+}
+
 /// Folder for files made from `clip`: next to it, unless it is a Moments file
 /// (that folder belongs to SteelSeries), then the capture folder.
 pub fn output_dir_for(clip: &Clip, capture_dir: &Path) -> Result<PathBuf> {
@@ -439,10 +463,8 @@ pub fn export_trimmed(
     let dir = output_dir_for(&orig, capture_dir)?;
     let dir = dir.as_path();
     let stem = orig.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
-    let final_path = crate::save::unique_clip_path(dir, &format!("{stem}__trim.mp4"));
-    let mut tmp = final_path.clone().into_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    // Reserved, so `final_path` is ours alone and may be deleted on failure below.
+    let (final_path, tmp) = reserve_output(dir, &format!("{stem}__trim.mp4"))?;
 
     let reencode = accurate.map(|wanted| crate::export::export_encoder(ffmpeg, wanted));
     let result = run_ffmpeg(ffmpeg, &export_args(&orig.path, &tmp, t_in, t_out, reencode), export_timeout(t_out - t_in))
@@ -887,6 +909,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(strip_path(dir.path(), "a")).unwrap(), "10+10");
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names.len(), 2, "only the video and the strip, no temp files: {names:?}");
+    }
+
+    #[test]
+    fn reserve_output_never_hands_out_a_name_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f1, t1) = reserve_output(dir.path(), "a__trim.mp4").unwrap();
+        let (f2, t2) = reserve_output(dir.path(), "a__trim.mp4").unwrap();
+        assert_eq!(f1, dir.path().join("a__trim.mp4"));
+        assert_eq!(f2, dir.path().join("a__trim_2.mp4"), "the first name is reserved before FFmpeg writes it");
+        assert!(t1.is_file() && t2.is_file());
+        // Once the first export lands, its name stays taken.
+        std::fs::rename(&t1, &f1).unwrap();
+        let (f3, _) = reserve_output(dir.path(), "a__trim.mp4").unwrap();
+        assert_eq!(f3, dir.path().join("a__trim_3.mp4"));
     }
 
     #[test]
