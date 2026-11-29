@@ -625,7 +625,7 @@ mod tests {
         Segment { index: i, path: PathBuf::from(format!("{i}.ts")), start: at(start), end: at(end), layout: 0 }
     }
     fn ev(s: f64, kind: MarkerKind, label: &str) -> BusEvent {
-        BusEvent { at: at(s), kind, label: label.into() }
+        BusEvent { at: at(s), kind, label: label.into(), trigger: None }
     }
 
     #[test]

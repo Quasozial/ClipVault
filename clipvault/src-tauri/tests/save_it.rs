@@ -241,8 +241,8 @@ mod save {
         sleep(Duration::from_secs(12)).await; // ~14 s of buffer incl. the first segment
 
         let now = SystemTime::now();
-        r.bus.push(BusEvent { at: now - Duration::from_secs(3), kind: MarkerKind::Goal, label: "G".into() });
-        r.bus.push(BusEvent { at: now - Duration::from_secs(30), kind: MarkerKind::Goal, label: "old".into() });
+        r.bus.push(BusEvent { at: now - Duration::from_secs(3), kind: MarkerKind::Goal, label: "G".into(), trigger: None });
+        r.bus.push(BusEvent { at: now - Duration::from_secs(30), kind: MarkerKind::Goal, label: "old".into(), trigger: None });
         let (clip, gap, short) = unwrap_saved(r.svc.save(now, "Rocket League").await);
         r.sup.stop().await;
 

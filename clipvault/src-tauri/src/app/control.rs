@@ -7,7 +7,7 @@ use crate::capture::supervisor::SupervisorEvent;
 use crate::db;
 use crate::db::clips::MarkerKind;
 use crate::db::games::Game;
-use crate::events::BusEvent;
+use crate::events::{BusEvent, Trigger};
 use crate::locks;
 use crate::game_watcher::{CaptureTarget, GameWatcher, ProcessSource};
 use crate::notify::APP_TITLE;
@@ -196,7 +196,7 @@ pub(super) async fn levels_loop(core: Arc<AppCore>, mut rx: mpsc::Receiver<Level
         det.set_threshold(threshold);
         if enabled && let Some(t) = det.feed_window(dbfs, at) {
             tracing::info!("laugh marker");
-            core.bus.push(BusEvent { at: t, kind: MarkerKind::Laugh, label: "Laugh".into() });
+            core.bus.push(BusEvent { at: t, kind: MarkerKind::Laugh, label: "Laugh".into(), trigger: Some(Trigger::Laugh) });
         }
         if core.settings_open.load(Ordering::Relaxed) {
             core.ui.mic_level(dbfs);

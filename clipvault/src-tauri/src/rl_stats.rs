@@ -6,7 +6,7 @@
 
 use crate::db::clips::MarkerKind;
 use crate::db::games::Game;
-use crate::events::{BusEvent, EventBus};
+use crate::events::{BusEvent, EventBus, Trigger};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::net::SocketAddr;
@@ -160,7 +160,7 @@ pub async fn run_listener_with(
                     Ok(n) => {
                         for v in framer.feed(&chunk[..n]) {
                             if let Some(ev) = parse_value(&v) {
-                                bus.push(BusEvent { at: SystemTime::now(), kind: ev.kind, label: ev.label });
+                                bus.push(BusEvent { at: SystemTime::now(), kind: ev.kind, label: ev.label, trigger: Some(Trigger::RlGoal) });
                             }
                         }
                     }

@@ -24,7 +24,7 @@ use crate::capture::kick::DesktopKicker;
 use crate::capture::supervisor::{Health, Supervisor, SupervisorEvent};
 use crate::db;
 use crate::db::clips::MarkerKind;
-use crate::events::{BusEvent, EventBus};
+use crate::events::{BusEvent, EventBus, Trigger};
 use crate::locks;
 use crate::game_watcher::{CaptureTarget, ProcessSource};
 use crate::notify::{self, Sound, Ui, APP_TITLE};
@@ -417,7 +417,7 @@ impl AppCore {
 
     /// Mark hotkey: a manual marker at `at` plus a short tick.
     pub fn mark(&self, at: SystemTime) {
-        self.bus.push(BusEvent { at, kind: MarkerKind::Manual, label: "Marker".into() });
+        self.bus.push(BusEvent { at, kind: MarkerKind::Manual, label: "Marker".into(), trigger: Some(Trigger::Manual) });
         self.ui.play(Sound::Mark);
         tracing::info!("manual marker");
     }
