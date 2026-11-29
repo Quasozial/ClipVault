@@ -142,6 +142,21 @@ pub async fn export_clip(
     .await
 }
 
+/// Puts an exported clip on the clipboard as a file (paste into Discord etc.).
+/// Only files in `<capture dir>/Exports` (see [`crate::clipboard::export_path_allowed`]).
+#[tauri::command]
+pub async fn copy_file_to_clipboard(core: Core<'_>, path: String) -> Result<(), String> {
+    let capture_dir = core.settings().capture_dir;
+    blocking(move || {
+        let path = PathBuf::from(path);
+        if !crate::clipboard::export_path_allowed(&path, &capture_dir) {
+            anyhow::bail!("Only exported clips can be copied");
+        }
+        crate::clipboard::copy_files(&[path])
+    })
+    .await
+}
+
 /// Opens Explorer with the file selected.
 /// Only files ClipVault made or knows (see [`library::revealable`]).
 #[tauri::command]

@@ -379,6 +379,7 @@ pub fn run() {
             commands::set_starred_many,
             commands::add_tags_many,
             commands::export_clip,
+            commands::copy_file_to_clipboard,
             commands::reveal_in_folder,
             commands::ensure_thumbnail,
             commands::ensure_scrub_strip,

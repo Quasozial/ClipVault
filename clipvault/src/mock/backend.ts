@@ -349,6 +349,9 @@ export function createMockBackend(): Backend {
           }
           return { ...c };
         }),
+    copy_file_to_clipboard: async () => {
+      await sleep(100);
+    },
     export_clip: async ({ id, options }) => {
       const c = find(id);
       const o = options as ExportOptions;

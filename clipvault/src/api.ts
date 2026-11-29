@@ -382,6 +382,8 @@ export const api = {
   addTagsMany: (ids: string[], tags: string[]) => call<Clip[]>("add_tags_many", { ids, tags }),
   /** Re-encodes for sharing into `<capture dir>/Exports`; returns the new file's path. */
   exportClip: (id: string, options: ExportOptions) => call<string>("export_clip", { id, options }),
+  /** Only files in <capture dir>\Exports. */
+  copyFileToClipboard: (path: string) => call<void>("copy_file_to_clipboard", { path }),
   revealInFolder: (path: string) => call<null>("reveal_in_folder", { path }),
   ensureThumbnail: (id: string) => call<string | null>("ensure_thumbnail", { id }),
   /** Hover-scrub strip: 8 frames side by side in one JPEG; `null` when it cannot be made. */
