@@ -1,11 +1,11 @@
 {
-    "version":  "0.2.3",
-    "notes":  "Updates: if GitHub Releases is blocked or rate-limited, ClipVault now falls back to two mirrors of the update manifest, and a failed check shows what each server answered.",
-    "pub_date":  "2026-11-28T18:11:43Z",
+    "version":  "0.2.4",
+    "notes":  "Stability and quality release.\n\n**Fixes**\n- The app now shows an error message instead of silently closing when the clip library can\u0027t be opened.\n- Settings can no longer be lost after a crash or power cut; a backup is restored if the file is damaged.\n- Desktop audio no longer stalls after running for several days.\n- An unexpected UI error no longer leaves a blank window; you can reload or go back to the library.\n- Changing the clip folder no longer moves clips imported from SteelSeries Moments.\n- Imported Moments titles and tags are no longer overwritten when editing a clip.\n- Recording follows the right monitor again after a monitor sleeps, a game restarts, or anti-cheat relaunches it.\n- Recording recovers if an audio device is removed or the audio service restarts, instead of freezing.\n- Separate audio tracks keep playing when they finish loading after playback started.\n- Thumbnails, waveforms and exports are written safely, so a crash no longer leaves broken files.\n- Deleting clips no longer blocks the library; moving clips to a mounted drive or junction now works.\n- Lower memory use when recording at 4K, and FFmpeg logs no longer grow without limit.\n- Smoother scrolling and searching in large libraries.\n",
+    "pub_date":  "2026-11-29T13:08:38Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3VUMmVUd3J3cXVPcmNGOWpabjlXamJ0WDFUK1BFcUFyaTRTVVc5Y290dXM5bHh0bE5ZMDhvOHpPZ1BVSldFclJNcFV4RFNiVEpXVG96MjAzYXdlK1FrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1ODg5NTAzCWZpbGU6Q2xpcFZhdWx0XzAuMi4zX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMwpObEl3UExSdE50UkhvM3lwa2hkRkdLcXhjZFdESXI4cEFmb2pqNUJ2L1BISzFzUENpSjB0b0pFMk5LbkozL0tHaStnMXllMDdQM24xTXowS05STEFBdz09Cg==",
-                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.2.3/ClipVault_0.2.3_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L2pENDNRcWNlZHYrUEkvS3cxUkNIcWtrMHp3UWNGWFZ3OTdLOHVWMWoxYnpvcEhXN3UvNllDWmYwaG9GUUg0akhHR3dRbW5wMC9xQ1JQRG5sMkIvb3dzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTU3NzE4CWZpbGU6Q2xpcFZhdWx0XzAuMi40X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuNAprN0pJelRYN2Q5RUl1bG9QYXBwQ0ZFVGpzZm5IWnZZZVA0VzgyVUtLeUpvc0p3WU14Q1VTRHFhdmlqcUxwNVZkaU9rdFFtOFRQUE0zdGdEQmlOcytDZz09Cg==",
+                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.2.4/ClipVault_0.2.4_x64-setup.exe"
                                          }
                   }
 }
