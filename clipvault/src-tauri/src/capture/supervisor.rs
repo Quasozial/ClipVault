@@ -466,8 +466,8 @@ struct Inner {
     retention: Mutex<Duration>,
     segments: Arc<Mutex<SegmentIndex>>,
     /// Expired segment files that could not be deleted yet (sharing
-    /// violation); retried on every ingest.
-    pending_delete: Mutex<Vec<PathBuf>>,
+    /// violation); retried on every ingest, for a bounded time.
+    pending_delete: Mutex<Vec<PendingDelete>>,
     health: RwLock<Health>,
     events: broadcast::Sender<SupervisorEvent>,
     kill_for_test: Notify,
@@ -506,8 +506,8 @@ impl Inner {
             idx.prune(SystemTime::now())
         };
         let mut doomed = std::mem::take(&mut *locks::lock(&self.pending_delete));
-        doomed.extend(removed);
-        let failed: Vec<PathBuf> = doomed.into_iter().filter(|p| !delete_segment(p)).collect();
+        doomed.extend(removed.into_iter().map(PendingDelete::new));
+        let failed = retry_deletes(doomed, Instant::now(), &remove_if_present);
         locks::lock(&self.pending_delete).extend(failed);
         for s in new {
             let _ = self.events.send(SupervisorEvent::SegmentClosed(s));
@@ -519,14 +519,63 @@ impl Inner {
 
 /// Deletes an expired segment file; false if it is still there (retry later).
 fn delete_segment(p: &Path) -> bool {
-    match std::fs::remove_file(p) {
+    match remove_if_present(p) {
         Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => {
             tracing::warn!("could not delete expired {p:?} (retried later): {e}");
             false
         }
     }
+}
+
+/// `remove_file` that counts an already missing file as deleted.
+fn remove_if_present(p: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+/// An expired segment file whose deletion keeps failing (another process,
+/// e.g. a player or virus scanner, holds it open) is retried this long,
+/// then left alone (a later start in the folder wipes it).
+const PENDING_DELETE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+/// ... or this many times, whichever comes first.
+const PENDING_DELETE_MAX_ATTEMPTS: u32 = 300;
+
+/// An expired segment file still to be deleted.
+#[derive(Debug)]
+struct PendingDelete {
+    path: PathBuf,
+    attempts: u32,
+    since: Option<Instant>,
+}
+
+impl PendingDelete {
+    fn new(path: PathBuf) -> Self {
+        PendingDelete { path, attempts: 0, since: None }
+    }
+}
+
+/// Tries to delete every pending file once; returns those still there. Logs
+/// only a file's first failure and when it is given up on (see
+/// [`PENDING_DELETE_MAX_AGE`]), not every retry.
+fn retry_deletes(pending: Vec<PendingDelete>, now: Instant, delete: &dyn Fn(&Path) -> std::io::Result<()>) -> Vec<PendingDelete> {
+    let mut left = Vec::new();
+    for mut d in pending {
+        let Err(e) = delete(&d.path) else { continue };
+        d.attempts += 1;
+        let since = *d.since.get_or_insert(now);
+        if d.attempts == 1 {
+            tracing::warn!("could not delete expired {:?} (retrying): {e}", d.path);
+        }
+        if d.attempts >= PENDING_DELETE_MAX_ATTEMPTS || now.saturating_duration_since(since) >= PENDING_DELETE_MAX_AGE {
+            tracing::warn!("giving up deleting expired {:?} after {} attempts: {e}", d.path, d.attempts);
+        } else {
+            left.push(d);
+        }
+    }
+    left
 }
 
 async fn kill(child: &mut Option<Child>) {
@@ -1191,6 +1240,28 @@ mod tests {
         assert!(kept.exists() && log.exists() && other_seg.exists() && foreign.exists());
         assert!(!partial.exists(), "partial segment of the killed run");
         assert!(!list.exists(), "list CSV of the ended run");
+    }
+
+    #[test]
+    fn undeletable_segments_are_given_up_on() {
+        let t0 = Instant::now();
+        let locked = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let mut pending = vec![PendingDelete::new("a.ts".into())];
+        pending = retry_deletes(pending, t0, &locked);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].attempts, 1);
+        pending = retry_deletes(pending, t0 + Duration::from_secs(2), &locked);
+        assert_eq!(pending.len(), 1, "retried while young");
+        assert!(retry_deletes(pending, t0 + PENDING_DELETE_MAX_AGE, &locked).is_empty(), "dropped once too old");
+
+        let mut pending = vec![PendingDelete::new("b.ts".into())];
+        for _ in 0..PENDING_DELETE_MAX_ATTEMPTS {
+            pending = retry_deletes(pending, t0, &locked);
+        }
+        assert!(pending.is_empty(), "dropped after the attempt cap");
+
+        let ok = |_: &Path| Ok(());
+        assert!(retry_deletes(vec![PendingDelete::new("c.ts".into())], t0, &ok).is_empty());
     }
 
     #[test]
