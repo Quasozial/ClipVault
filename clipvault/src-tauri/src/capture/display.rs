@@ -403,6 +403,11 @@ mod tests {
 
     #[test]
     fn list_displays_smoke() {
+        // Needs a real monitor on GPU adapter 0; hosted CI runners (CI=true) have none.
+        if std::env::var_os("CI").is_some() {
+            eprintln!("SKIP: CI is set; no real display to enumerate");
+            return;
+        }
         let ds = list_displays().expect("list_displays");
         eprintln!("{ds:#?}");
         assert!(!ds.is_empty());

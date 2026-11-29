@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Windows only: the backend uses the windows crate, WASAPI and D3D11.
+jobs:
+  frontend:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: clipvault
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: clipvault/package-lock.json
+
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npx vitest run
+
+  rust:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      # FFmpeg sidecar: tauri-build fails when bundle.externalBin
+      # (binaries/ffmpeg-x86_64-pc-windows-msvc.exe) is missing, and
+      # compress tests encode with it (libsvtav1, software). Pinned release
+      # plus its SHA-256 from the GitHub release asset digest.
+      FFMPEG_VERSION: "9.1"
+      FFMPEG_SHA256: 1a86f2c8b51b4990ae9a0b0f8bd4f345f5c79389d293ac3fda128a58ec507b16
+    defaults:
+      run:
+        working-directory: clipvault/src-tauri
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clipvault/src-tauri
+
+      - name: Cache FFmpeg sidecar
+        id: ffmpeg-cache
+        uses: actions/cache@v6
+        with:
+          path: clipvault/src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
+          key: ffmpeg-sidecar-${{ env.FFMPEG_VERSION }}-${{ env.FFMPEG_SHA256 }}-${{ hashFiles('scripts/fetch-ffmpeg.ps1') }}
+
+      - name: Fetch FFmpeg sidecar
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg.7z'
+          $url = "https://github.com/GyanD/codexffmpeg/releases/download/$env:FFMPEG_VERSION/ffmpeg-$env:FFMPEG_VERSION-full_build.7z"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:FFMPEG_SHA256) { throw "FFmpeg archive SHA-256 mismatch: $hash" }
+          $dir = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          7z x $archive "-o$dir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
+          $exe = Get-ChildItem -LiteralPath $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $exe) { throw "ffmpeg.exe not found in the archive" }
+          # Checks ddagrab / NVENC are compiled in, then copies to binaries/.
+          ./scripts/fetch-ffmpeg.ps1 -Source $exe.FullName
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Hardware tests (GPU capture, audio devices, NVENC) are #[ignore]d or
+      # opt-in via CLIPVAULT_FFMPEG; list_displays_smoke skips when CI is set.
+      - name: Test
+        run: cargo test
