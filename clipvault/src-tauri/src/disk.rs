@@ -94,6 +94,14 @@ pub fn volume_key(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether a failed rename crossed volumes (`ERROR_NOT_SAME_DEVICE` / `EXDEV`).
+/// [`volume_key`] only compares drive letters, so a folder mounted into a
+/// drive (mount point, junction) needs a copy although the letters match.
+pub fn crosses_devices(e: &std::io::Error) -> bool {
+    const ERROR_NOT_SAME_DEVICE: i32 = 17;
+    e.kind() == std::io::ErrorKind::CrossesDevices || (cfg!(windows) && e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE))
+}
+
 /// Per-volume low-space warning state with hysteresis.
 #[derive(Debug, Default)]
 pub struct LowSpaceWatcher {
@@ -147,6 +155,15 @@ mod tests {
         assert_eq!(format_bytes(1), "1 MB");
         assert_eq!(format_bytes(850 * MIB), "850 MB");
         assert_eq!(format_bytes(12 * GIB + 300 * MIB), "12.3 GB");
+    }
+
+    #[test]
+    fn cross_device_rename_errors_are_recognised() {
+        assert!(crosses_devices(&std::io::Error::from(std::io::ErrorKind::CrossesDevices)));
+        #[cfg(windows)]
+        assert!(crosses_devices(&std::io::Error::from_raw_os_error(17)));
+        assert!(!crosses_devices(&std::io::Error::from(std::io::ErrorKind::NotFound)));
+        assert!(!crosses_devices(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
     }
 
     #[cfg(windows)]

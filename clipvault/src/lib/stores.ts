@@ -26,17 +26,26 @@ function store<T>(initial: T) {
 const health = store<Health | null>(null);
 let healthStarted = false;
 
+/** Starts tracking recorder health (once): `get_health`, then `health-changed`. */
+export function startHealth(): void {
+  if (healthStarted) return;
+  healthStarted = true;
+  on("health-changed", (h) => health.set(h));
+  api.getHealth().then(
+    (h) => {
+      // A `health-changed` event may have come in first; it is newer.
+      if (!health.get()) health.set(h);
+    },
+    (e) => reportError("Could not read recorder status", e),
+  );
+}
+
+/** Current recorder health without subscribing (`null` until known). */
+export const currentHealth = (): Health | null => health.get();
+
 /** Recorder health from `get_health`, then kept current by `health-changed`. */
 export function useHealth(): Health | null {
-  useEffect(() => {
-    if (healthStarted) return;
-    healthStarted = true;
-    on("health-changed", (h) => health.set(h));
-    api.getHealth().then(
-      (h) => health.set(h),
-      (e) => reportError("Could not read recorder status", e),
-    );
-  }, []);
+  useEffect(startHealth, []);
   return useSyncExternalStore(health.subscribe, health.get);
 }
 

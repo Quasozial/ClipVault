@@ -140,26 +140,36 @@ pub fn is_foreign(clip: &Clip) -> bool {
 
 /// Moves the clip file to the Recycle Bin and removes the row and thumbnail.
 /// An imported Moments clip only leaves the library; its file stays put.
-pub fn delete_clip(conn: &Connection, id: &str) -> Result<()> {
-    delete_clip_with(conn, id, &|p| trash::delete(p).map_err(|e| e.to_string()))
+pub fn delete_clip(db: &Mutex<Connection>, id: &str) -> Result<()> {
+    delete_clip_with(db, id, &|p| trash::delete(p).map_err(|e| e.to_string()))
 }
 
 /// [`delete_clip`] with the trash operation injected. A file that is already
-/// gone still removes the row; any other trash failure keeps the row. The row
-/// is deleted first inside a transaction that only commits once the file is in
-/// the Recycle Bin, so file and row never disagree.
-pub fn delete_clip_with(conn: &Connection, id: &str, trasher: &dyn Fn(&Path) -> Result<(), String>) -> Result<()> {
-    let clip = get_clip(conn, id)?;
-    let tx = conn.unchecked_transaction()?;
-    clips::delete_rows(&tx, id).context("Could not remove the clip from the library")?;
+/// gone still removes the row; any other trash failure keeps the row. The file
+/// goes to the Recycle Bin first, without the DB lock held (that can take
+/// seconds), and the row is only removed afterwards in a short transaction, so
+/// a row is never removed while its file is still in place. Should removing
+/// the row fail, it points at a missing file and deleting again removes it.
+pub fn delete_clip_with(db: &Mutex<Connection>, id: &str, trasher: &dyn Fn(&Path) -> Result<(), String>) -> Result<()> {
+    let clip = get_clip(&crate::locks::lock(db), id)?;
     if !is_foreign(&clip) && clip.path.exists() {
         if let Err(e) = trasher(&clip.path) {
             if clip.path.exists() {
-                bail!("Could not move {} to the Recycle Bin: {e}", clip.path.display()); // rolls back
+                bail!("Could not move {} to the Recycle Bin: {e}", clip.path.display());
             }
         }
     }
-    tx.commit()?;
+    {
+        let conn = crate::locks::lock(db);
+        let tx = conn.unchecked_transaction()?;
+        match clips::get(&tx, id)? {
+            // Moved (relocation) while we trashed: its file is elsewhere now.
+            Some(now) if now.path != clip.path => bail!("The clip was moved while being deleted. Try again."),
+            Some(_) => clips::delete_rows(&tx, id).context("Could not remove the clip from the library")?,
+            None => {}
+        }
+        tx.commit()?;
+    }
     if let Some(t) = &clip.thumbnail_path {
         let _ = std::fs::remove_file(t);
     }
@@ -234,12 +244,13 @@ fn generate_thumb_locked(ffmpeg: &Path, video: &Path, out: &Path, at_s: f64) -> 
     crate::thumbs::generate_thumbnail(ffmpeg, video, out, at_s)
 }
 
-/// Whether a stored thumbnail path can be shown: an existing file directly in
-/// `thumbs_dir` (the only folder the webview may read thumbnails from). Paths
-/// from an older data folder, a sandbox redirect or a hand-edited DB fail this.
+/// Whether a stored thumbnail path can be shown: an existing, non-empty file
+/// directly in `thumbs_dir` (the only folder the webview may read thumbnails
+/// from). Paths from an older data folder, a sandbox redirect or a hand-edited
+/// DB fail this, and so does an empty file left by an interrupted write.
 fn usable_thumb(p: &Path, thumbs_dir: &Path) -> bool {
     use std::path::Component;
-    if p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) || !p.is_file() {
+    if p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) || !crate::thumbs::nonempty_file(p) {
         return false;
     }
     let (Some(parent), dir) = (p.parent(), dunce::simplified(thumbs_dir)) else { return false };
@@ -306,24 +317,60 @@ pub fn strip_path(thumbs_dir: &Path, id: &str) -> PathBuf {
 /// first use and cached next to the thumbnails. `Ok(None)` when the video is
 /// missing. Shares [`THUMB_LOCK`] with thumbnails: one FFmpeg at a time.
 pub fn ensure_scrub_strip(db: &Mutex<Connection>, ffmpeg: &Path, thumbs_dir: &Path, id: &str) -> Result<Option<String>> {
+    ensure_scrub_strip_with(db, thumbs_dir, id, &|video, out, start, span| crate::thumbs::generate_strip(ffmpeg, video, out, start, span))
+}
+
+/// Strip writer: `(video, out, start_s, span_s)`.
+type StripGen<'a> = dyn Fn(&Path, &Path, f64, f64) -> Result<()> + 'a;
+
+/// [`ensure_scrub_strip`] with the strip generation injected.
+fn ensure_scrub_strip_with(db: &Mutex<Connection>, thumbs_dir: &Path, id: &str, generate: &StripGen) -> Result<Option<String>> {
     let out = strip_path(thumbs_dir, id);
     let clip = get_clip(&crate::locks::lock(db), id)?;
     if !clip.path.is_file() {
         return Ok(None);
     }
-    if out.is_file() {
+    if crate::thumbs::nonempty_file(&out) {
         return Ok(Some(out.to_string_lossy().into_owned()));
     }
     let _guard = THUMB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if out.is_file() {
+    if crate::thumbs::nonempty_file(&out) {
         return Ok(Some(out.to_string_lossy().into_owned()));
     }
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let (start, span) = crate::thumbs::strip_window(clip.duration_s, clip.trim_in, clip.trim_out);
-    crate::thumbs::generate_strip(ffmpeg, &clip.path, &out, start, span)?;
-    Ok(Some(out.to_string_lossy().into_owned()))
+    // `set_trim` may change the range (and drop the strip) while FFmpeg runs, so
+    // the strip is made under a temp name and only published if the range it
+    // was made for is still current, checked and renamed under the DB lock
+    // (`set_trim` updates the row under that lock before calling `forget_strip`).
+    let mut clip = clip;
+    for _ in 0..3 {
+        let window = crate::thumbs::strip_window(clip.duration_s, clip.trim_in, clip.trim_out);
+        let staged = crate::thumbs::temp_sibling(&out);
+        generate(&clip.path, &staged, window.0, window.1)?;
+        let conn = crate::locks::lock(db);
+        let now = match get_clip(&conn, id) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_file(&staged);
+                return Err(e);
+            }
+        };
+        if crate::thumbs::strip_window(now.duration_s, now.trim_in, now.trim_out) == window {
+            let r = std::fs::rename(&staged, &out);
+            drop(conn);
+            if let Err(e) = r {
+                let _ = std::fs::remove_file(&staged);
+                bail!("could not store the scrub strip at {}: {e}", out.display());
+            }
+            return Ok(Some(out.to_string_lossy().into_owned()));
+        }
+        drop(conn);
+        let _ = std::fs::remove_file(&staged);
+        clip = now;
+    }
+    Ok(None)
 }
 
 /// Drops a cached strip (trim changed, clip deleted). Errors are ignored.
@@ -364,6 +411,30 @@ pub(crate) fn run_ffmpeg(ffmpeg: &Path, args: &[std::ffi::OsString], timeout: st
     crate::ffmpeg_proc::run_ok(ffmpeg, args, timeout, "export").map(|_| ())
 }
 
+/// Picks a free `dir\file_name` (see [`crate::save::unique_clip_path`]) and
+/// reserves it by creating its `<name>.tmp` with `create_new`, so a concurrent
+/// export or save cannot pick the same name before FFmpeg has written it.
+/// Returns `(final, tmp)`: the caller writes `tmp` and renames it to `final`,
+/// or deletes `tmp`; either way it owns both paths.
+pub(crate) fn reserve_output(dir: &Path, file_name: &str) -> Result<(PathBuf, PathBuf)> {
+    for _ in 0..100 {
+        let final_path = crate::save::unique_clip_path(dir, file_name);
+        let mut tmp = final_path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            // Someone may have renamed their file into the name meanwhile.
+            Ok(_) if final_path.exists() => {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            Ok(_) => return Ok((final_path, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", tmp.display())),
+        }
+    }
+    bail!("Could not find a free file name in {}", dir.display())
+}
+
 /// Folder for files made from `clip`: next to it, unless it is a Moments file
 /// (that folder belongs to SteelSeries), then the capture folder.
 pub fn output_dir_for(clip: &Clip, capture_dir: &Path) -> Result<PathBuf> {
@@ -402,10 +473,8 @@ pub fn export_trimmed(
     let dir = output_dir_for(&orig, capture_dir)?;
     let dir = dir.as_path();
     let stem = orig.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
-    let final_path = crate::save::unique_clip_path(dir, &format!("{stem}__trim.mp4"));
-    let mut tmp = final_path.clone().into_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    // Reserved, so `final_path` is ours alone and may be deleted on failure below.
+    let (final_path, tmp) = reserve_output(dir, &format!("{stem}__trim.mp4"))?;
 
     let reencode = accurate.map(|wanted| crate::export::export_encoder(ffmpeg, wanted));
     let result = run_ffmpeg(ffmpeg, &export_args(&orig.path, &tmp, t_in, t_out, reencode), export_timeout(t_out - t_in))
@@ -807,6 +876,66 @@ mod tests {
     }
 
     #[test]
+    fn scrub_strip_regenerates_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("a.mp4");
+        std::fs::write(&video, b"x").unwrap();
+        let mut c = clip("a", "A", "RL", &[], "2026-11-01T10:00:00+01:00");
+        c.path = video;
+        let conn = open_memory().unwrap();
+        crate::db::clips::insert(&conn, &c).unwrap();
+        let db = Mutex::new(conn);
+        let strip = strip_path(dir.path(), "a");
+        std::fs::write(&strip, b"").unwrap();
+        let got = ensure_scrub_strip_with(&db, dir.path(), "a", &|_, out, _, _| Ok(std::fs::write(out, b"new")?)).unwrap();
+        assert_eq!(got.as_deref(), Some(strip.to_string_lossy().as_ref()));
+        assert_eq!(std::fs::read(&strip).unwrap(), b"new");
+    }
+
+    #[test]
+    fn scrub_strip_for_a_stale_trim_is_never_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("a.mp4");
+        std::fs::write(&video, b"x").unwrap();
+        let mut c = clip("a", "A", "RL", &[], "2026-11-01T10:00:00+01:00");
+        c.path = video;
+        c.duration_s = 60.0;
+        let conn = open_memory().unwrap();
+        crate::db::clips::insert(&conn, &c).unwrap();
+        let db = Mutex::new(conn);
+        let calls = std::cell::Cell::new(0);
+        let generate = |_: &Path, out: &Path, start: f64, span: f64| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                // The user trims while FFmpeg works on the old range.
+                set_trim(&crate::locks::lock(&db), "a", Some(10.0), Some(20.0)).unwrap();
+                forget_strip(dir.path(), "a");
+            }
+            Ok(std::fs::write(out, format!("{start}+{span}"))?)
+        };
+        let got = ensure_scrub_strip_with(&db, dir.path(), "a", &generate).unwrap();
+        assert!(got.is_some());
+        assert_eq!(calls.get(), 2, "regenerated for the new range");
+        assert_eq!(std::fs::read_to_string(strip_path(dir.path(), "a")).unwrap(), "10+10");
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 2, "only the video and the strip, no temp files: {names:?}");
+    }
+
+    #[test]
+    fn reserve_output_never_hands_out_a_name_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f1, t1) = reserve_output(dir.path(), "a__trim.mp4").unwrap();
+        let (f2, t2) = reserve_output(dir.path(), "a__trim.mp4").unwrap();
+        assert_eq!(f1, dir.path().join("a__trim.mp4"));
+        assert_eq!(f2, dir.path().join("a__trim_2.mp4"), "the first name is reserved before FFmpeg writes it");
+        assert!(t1.is_file() && t2.is_file());
+        // Once the first export lands, its name stays taken.
+        std::fs::rename(&t1, &f1).unwrap();
+        let (f3, _) = reserve_output(dir.path(), "a__trim.mp4").unwrap();
+        assert_eq!(f3, dir.path().join("a__trim_3.mp4"));
+    }
+
+    #[test]
     fn scrub_strip_none_when_video_missing() {
         let dir = tempfile::tempdir().unwrap();
         let conn = open_memory().unwrap();
@@ -881,11 +1010,13 @@ mod tests {
         with_path(&conn, "a", &file, None);
         conn.execute("UPDATE clips SET source = 'moments', source_id = 'm-a' WHERE id = 'a'", []).unwrap();
         let trashed = std::cell::Cell::new(false);
-        delete_clip_with(&conn, "a", &|_| {
+        let db = Mutex::new(conn);
+        delete_clip_with(&db, "a", &|_| {
             trashed.set(true);
             Ok(())
         })
         .unwrap();
+        let conn = db.into_inner().unwrap();
         assert!(!trashed.get(), "a SteelSeries file must never go to the Recycle Bin");
         assert!(file.exists());
         assert!(crate::db::clips::get(&conn, "a").unwrap().is_none());
@@ -1020,6 +1151,8 @@ mod tests {
         std::fs::create_dir_all(&thumbs).unwrap();
         let inside = thumbs.join("x.jpg");
         assert!(!usable_thumb(&inside, &thumbs), "missing file");
+        std::fs::write(&inside, b"").unwrap();
+        assert!(!usable_thumb(&inside, &thumbs), "empty file from an interrupted write");
         std::fs::write(&inside, b"jpg").unwrap();
         assert!(usable_thumb(&inside, &thumbs));
         let outside = dir.path().join("x.jpg");
@@ -1037,11 +1170,12 @@ mod tests {
         let thumb = std::env::temp_dir().join(format!("clipvault-test-{}.jpg", uuid::Uuid::new_v4()));
         std::fs::write(&thumb, b"jpg").unwrap();
         with_path(&conn, "a", &file, Some(&thumb));
-        delete_clip(&conn, "a").unwrap();
+        let db = Mutex::new(conn);
+        delete_clip(&db, "a").unwrap();
         assert!(!file.exists(), "file must be gone from its path (Recycle Bin)");
         assert!(!thumb.exists());
-        assert!(crate::db::clips::get(&conn, "a").unwrap().is_none());
-        assert!(delete_clip(&conn, "a").is_err()); // unknown id
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "a").unwrap().is_none());
+        assert!(delete_clip(&db, "a").is_err()); // unknown id
     }
 
     #[test]
@@ -1049,29 +1183,63 @@ mod tests {
         let conn = seeded();
         let gone = std::env::temp_dir().join(format!("clipvault-test-{}.mp4", uuid::Uuid::new_v4()));
         with_path(&conn, "b", &gone, None);
-        delete_clip_with(&conn, "b", &|_| panic!("must not trash a missing file")).unwrap();
-        assert!(crate::db::clips::get(&conn, "b").unwrap().is_none());
+        let db = Mutex::new(conn);
+        delete_clip_with(&db, "b", &|_| panic!("must not trash a missing file")).unwrap();
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "b").unwrap().is_none());
     }
 
-    /// If the row cannot be removed, the file must stay where it is: never a
-    /// library entry pointing at a file in the Recycle Bin.
+    /// The DB lock is not held while the file goes to the Recycle Bin, so other
+    /// library commands are not blocked behind a slow trash operation.
     #[test]
-    fn delete_row_failure_keeps_file() {
+    fn delete_does_not_hold_db_lock_while_trashing() {
+        let conn = seeded();
+        let file = temp_clip_file();
+        with_path(&conn, "a", &file, None);
+        let db = Mutex::new(conn);
+        delete_clip_with(&db, "a", &|p| {
+            assert!(db.try_lock().is_ok(), "DB lock held during trash");
+            std::fs::remove_file(p).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "a").unwrap().is_none());
+    }
+
+    /// The row is only removed once the file is in the Recycle Bin. If removing
+    /// the row then fails, it is left pointing at the missing file, and a second
+    /// delete removes it without touching any file.
+    #[test]
+    fn delete_row_failure_is_recoverable() {
         let conn = seeded();
         let file = temp_clip_file();
         with_path(&conn, "a", &file, None);
         conn.execute_batch("CREATE TRIGGER no_delete BEFORE DELETE ON clips BEGIN SELECT RAISE(ABORT, 'database is locked'); END;")
             .unwrap();
-        let trashed = std::cell::Cell::new(false);
-        let r = delete_clip_with(&conn, "a", &|_| {
-            trashed.set(true);
-            Ok(())
+        let db = Mutex::new(conn);
+        let r = delete_clip_with(&db, "a", &|p| std::fs::remove_file(p).map_err(|e| e.to_string()));
+        assert!(r.is_err());
+        assert!(!file.exists());
+        crate::locks::lock(&db).execute_batch("DROP TRIGGER no_delete;").unwrap();
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "a").unwrap().is_some());
+        delete_clip_with(&db, "a", &|_| panic!("must not trash a missing file")).unwrap();
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "a").unwrap().is_none());
+    }
+
+    /// A clip relocated while its old path was being trashed keeps its row.
+    #[test]
+    fn delete_keeps_row_of_clip_moved_meanwhile() {
+        let conn = seeded();
+        let file = temp_clip_file();
+        let moved = temp_clip_file();
+        with_path(&conn, "a", &file, None);
+        let db = Mutex::new(conn);
+        let r = delete_clip_with(&db, "a", &|p| {
+            with_path(&crate::locks::lock(&db), "a", &moved, None);
+            std::fs::remove_file(p).map_err(|e| e.to_string())
         });
         assert!(r.is_err());
-        assert!(!trashed.get(), "file must not be trashed when the row stays");
-        assert!(file.exists());
-        conn.execute_batch("DROP TRIGGER no_delete;").unwrap();
-        assert!(crate::db::clips::get(&conn, "a").unwrap().is_some());
+        assert!(moved.exists());
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "a").unwrap().is_some());
+        let _ = std::fs::remove_file(&moved);
     }
 
     #[test]
@@ -1079,10 +1247,11 @@ mod tests {
         let conn = seeded();
         let file = temp_clip_file();
         with_path(&conn, "c", &file, None);
-        let err = delete_clip_with(&conn, "c", &|_| Err("locked by another process".into())).unwrap_err();
+        let db = Mutex::new(conn);
+        let err = delete_clip_with(&db, "c", &|_| Err("locked by another process".into())).unwrap_err();
         assert!(err.to_string().contains("locked"), "{err}");
         assert!(file.exists());
-        assert!(crate::db::clips::get(&conn, "c").unwrap().is_some());
+        assert!(crate::db::clips::get(&crate::locks::lock(&db), "c").unwrap().is_some());
         std::fs::remove_file(file).unwrap();
     }
 

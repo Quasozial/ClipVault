@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, type MovePreview, type MoveState } from "../api";
 import { formatBytes } from "../lib/format";
 import { dismissMove, startMove, useMove } from "../lib/stores";
+import { reportError } from "../lib/toast";
 
 const n = (k: number) => `${k} ${k === 1 ? "clip" : "clips"}`;
 
@@ -77,7 +78,10 @@ export function MoveStatusPanel() {
             disabled={stopping}
             onClick={() => {
               setStopping(true);
-              void api.cancelMoveClips();
+              api.cancelMoveClips().catch((e) => {
+                setStopping(false);
+                reportError("Could not cancel the move", e);
+              });
             }}
           >
             Cancel move
@@ -177,7 +181,10 @@ export function MoveClipsDialog({ from, to, preview, onClose }: { from: string; 
               disabled={stopping}
               onClick={() => {
                 setStopping(true);
-                void api.cancelMoveClips();
+                api.cancelMoveClips().catch((e) => {
+                  setStopping(false);
+                  reportError("Could not cancel the move", e);
+                });
               }}
             >
               Cancel

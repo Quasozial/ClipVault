@@ -181,7 +181,7 @@ pub async fn delete_clip(core: Core<'_>, id: String) -> Result<(), String> {
     let (db, thumbs) = (core.db(), core.thumbs_dir());
     let cache = crate::waveform::cache_dir(&thumbs);
     blocking(move || {
-        library::delete_clip(&crate::locks::lock(&db), &id)?;
+        library::delete_clip(&db, &id)?;
         crate::waveform::forget(&cache, &id);
         library::forget_strip(&thumbs, &id);
         Ok(())

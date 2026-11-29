@@ -140,6 +140,9 @@ function Pick(props: { id: string; label: string; value: string | number; onChan
   );
 }
 
+/** Delay before clip events reload the disk space figures. */
+const STORAGE_RELOAD_DEBOUNCE_MS = 500;
+
 /** Clip format choices with a size estimate, the clip drive's space and the clip folder. */
 function StorageSection(props: { draft: SettingsT; onChange(next: SettingsT): void }) {
   const { draft, onChange } = props;
@@ -148,19 +151,37 @@ function StorageSection(props: { draft: SettingsT; onChange(next: SettingsT): vo
   const [picking, setPicking] = useState(false);
   const dir = draft.capture_dir;
 
+  // Only the newest request may set the result: an older one (previous folder)
+  // can finish after it.
+  const requestNo = useRef(0);
   const load = useCallback(() => {
+    const no = ++requestNo.current;
     api.storageInfo(dir).then(
       (i) => {
+        if (no !== requestNo.current) return;
         setInfo(i);
         setInfoError(null);
       },
-      (e) => setInfoError(e instanceof Error ? e.message : String(e)),
+      (e) => {
+        if (no !== requestNo.current) return;
+        setInfoError(e instanceof Error ? e.message : String(e));
+      },
     );
   }, [dir]);
   useEffect(load, [load]);
-  useEffect(() => on("clip-saved", load), [load]);
-  useEffect(() => on("clip-updated", load), [load]);
-  useEffect(() => on("clips-moved", load), [load]);
+  // Clip events come in bursts (bulk edits, moves): one reload after they settle.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const later = () => {
+      clearTimeout(timer);
+      timer = setTimeout(load, STORAGE_RELOAD_DEBOUNCE_MS);
+    };
+    const offs = [on("clip-saved", later), on("clip-updated", later), on("clips-moved", later)];
+    return () => {
+      clearTimeout(timer);
+      offs.forEach((off) => off());
+    };
+  }, [load]);
 
   const length = Math.min(draft.save_length_s, draft.max_save_length_s);
   const quality = qualityOf(draft.bitrate_kbps, draft.output_height, draft.fps);
@@ -562,6 +583,8 @@ export function Settings({ section }: { section?: string }) {
   const [hotkeyErrors, setHotkeyErrors] = useState<HotkeyError[]>([]);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  /** Why the settings could not be loaded at all (nothing to show yet). */
+  const [loadError, setLoadError] = useState<string | null>(null);
   /** Offer to move the clips left in the old clip folder after it changed. */
   const [move, setMove] = useState<{ from: string; to: string; preview: MovePreview } | null>(null);
   const draftRef = useRef(draft);
@@ -579,8 +602,13 @@ export function Settings({ section }: { section?: string }) {
         const base = savedRef.current;
         setSaved(latest);
         setDraft(draft && base ? rebaseSettings(draft, base, latest) : latest);
+        setLoadError(null);
       },
-      (e) => reportError("Could not load settings", e),
+      (e) => {
+        reportError("Could not load settings", e);
+        // Without any settings yet the page has nothing to show: offer a retry.
+        if (!savedRef.current) setLoadError(e instanceof Error ? e.message : String(e));
+      },
     );
   }, []);
 
@@ -665,6 +693,27 @@ export function Settings({ section }: { section?: string }) {
   }, [loaded]);
 
   if (!draft || !saved) {
+    if (loadError) {
+      return (
+        <div className="settings settings-loading">
+          <div>
+            <p className="field-error" role="alert">
+              Could not load settings: {loadError}
+            </p>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setLoadError(null);
+                fetchSettings();
+              }}
+            >
+              Try again
+            </button>
+          </div>
+        </div>
+      );
+    }
     return <div className="settings settings-loading muted">Loading settings…</div>;
   }
 

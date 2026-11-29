@@ -45,8 +45,9 @@
 //!   FFmpeg's first error line and last line, and the run's log path.
 //! * When a run ends, its list CSV and any segment file that never made it
 //!   into the index (the partial segment of a killed process) are deleted
-//!   ([`clean_ended_run`]); only the newest [`KEEP_RUN_LOGS`] FFmpeg logs of a
-//!   session are kept. A watchdog failing for days therefore leaves a bounded
+//!   ([`clean_ended_run`]); only the newest [`KEEP_RUN_LOGS`] FFmpeg logs are
+//!   kept, across sessions, and a running FFmpeg's log is capped
+//!   ([`cap_log`]). A watchdog failing for days therefore leaves a bounded
 //!   number of files, not one set per retry.
 use crate::capture::args::{build_capture_args, hdr_pipe_name, layout_key, CaptureSpec, VideoSource};
 use crate::capture::hdr_grab::{HdrGrabConfig, HdrGrabber};
@@ -75,8 +76,12 @@ pub const MAX_RESTARTS_IN_WINDOW: usize = 3;
 pub const FAIL_BACKOFF: Duration = Duration::from_secs(10);
 
 const LIST_POLL: Duration = Duration::from_millis(250);
-/// FFmpeg logs of ended runs kept per session (the newest), for diagnosis.
+/// FFmpeg logs of ended runs kept (the newest, across sessions), for diagnosis.
 pub const KEEP_RUN_LOGS: usize = 10;
+/// A running FFmpeg's log is cut back to its last [`LOG_KEEP_BYTES`] once it
+/// grows past this (a process warning in a loop for hours).
+const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const LOG_KEEP_BYTES: u64 = 64 * 1024;
 const WATCHDOG_TICK: Duration = Duration::from_secs(1);
 /// How long a run waits for the native grabber to start (normally well under
 /// a second). Its setup can hang (a hung GPU, the window capture consent);
@@ -470,6 +475,52 @@ fn rotate_run_logs(logs: &mut VecDeque<PathBuf>, ended: PathBuf) {
     }
 }
 
+/// End-of-run cleanup as a drop guard, so it also runs when the supervision
+/// task panics: deletes the run's list and unindexed segments
+/// ([`clean_ended_run`]) and adds its log to the ring ([`rotate_run_logs`]).
+struct RunCleanup<'a> {
+    inner: &'a Inner,
+    dir: PathBuf,
+    prefix: String,
+    log: PathBuf,
+}
+
+impl Drop for RunCleanup<'_> {
+    fn drop(&mut self) {
+        let segments = &self.inner.segments;
+        clean_ended_run(&self.dir, &self.prefix, &|p| locks::lock(segments).contains(p));
+        rotate_run_logs(&mut locks::lock(&self.inner.ended_logs), std::mem::take(&mut self.log));
+    }
+}
+
+/// Opens the freshly created log `path` again append-only for FFmpeg's
+/// stderr: every write then lands at the end of the file, so [`cap_log`] can
+/// shorten it while FFmpeg keeps writing (no zero-filled gap).
+fn append_only(created: std::fs::File, path: &Path) -> std::io::Result<std::fs::File> {
+    drop(created);
+    std::fs::OpenOptions::new().append(true).open(path)
+}
+
+/// Cuts a log longer than `max` bytes back to a note plus its last `keep`
+/// bytes. Returns whether it did. The writer must append (see [`append_only`]).
+fn cap_log(path: &Path, max: u64, keep: u64) -> std::io::Result<bool> {
+    use std::io::Write;
+    let len = std::fs::metadata(path)?.len();
+    if len <= max {
+        return Ok(false);
+    }
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    f.seek(SeekFrom::Start(len.saturating_sub(keep)))?;
+    let mut tail = Vec::new();
+    (&mut f).take(keep).read_to_end(&mut tail)?;
+    f.set_len(0)?;
+    drop(f);
+    let mut out = std::fs::OpenOptions::new().append(true).open(path)?;
+    out.write_all(format!("[ClipVault: log passed {max} bytes; older output dropped]\n").as_bytes())?;
+    out.write_all(&tail)?;
+    Ok(true)
+}
+
 fn unix_micros(t: SystemTime) -> i64 {
     t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64)
 }
@@ -483,7 +534,7 @@ fn spawn_ffmpeg(ffmpeg: &Path, spec: &CaptureSpec) -> std::io::Result<Child> {
     cmd.args(build_capture_args(spec))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::from(log))
+        .stderr(Stdio::from(append_only(log, &log_path)?))
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -520,8 +571,11 @@ struct Inner {
     retention: Mutex<Duration>,
     segments: Arc<Mutex<SegmentIndex>>,
     /// Expired segment files that could not be deleted yet (sharing
-    /// violation); retried on every ingest.
-    pending_delete: Mutex<Vec<PathBuf>>,
+    /// violation); retried on every ingest, for a bounded time.
+    pending_delete: Mutex<Vec<PendingDelete>>,
+    /// FFmpeg logs of ended runs, oldest first (see [`rotate_run_logs`]).
+    /// Shared by all supervision sessions, so restarts do not each keep their own.
+    ended_logs: Mutex<VecDeque<PathBuf>>,
     health: RwLock<Health>,
     events: broadcast::Sender<SupervisorEvent>,
     kill_for_test: Notify,
@@ -560,8 +614,8 @@ impl Inner {
             idx.prune(SystemTime::now())
         };
         let mut doomed = std::mem::take(&mut *locks::lock(&self.pending_delete));
-        doomed.extend(removed);
-        let failed: Vec<PathBuf> = doomed.into_iter().filter(|p| !delete_segment(p)).collect();
+        doomed.extend(removed.into_iter().map(PendingDelete::new));
+        let failed = retry_deletes(doomed, Instant::now(), &remove_if_present);
         locks::lock(&self.pending_delete).extend(failed);
         for s in new {
             let _ = self.events.send(SupervisorEvent::SegmentClosed(s));
@@ -573,14 +627,63 @@ impl Inner {
 
 /// Deletes an expired segment file; false if it is still there (retry later).
 fn delete_segment(p: &Path) -> bool {
-    match std::fs::remove_file(p) {
+    match remove_if_present(p) {
         Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(e) => {
             tracing::warn!("could not delete expired {p:?} (retried later): {e}");
             false
         }
     }
+}
+
+/// `remove_file` that counts an already missing file as deleted.
+fn remove_if_present(p: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+/// An expired segment file whose deletion keeps failing (another process,
+/// e.g. a player or virus scanner, holds it open) is retried this long,
+/// then left alone (a later start in the folder wipes it).
+const PENDING_DELETE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+/// ... or this many times, whichever comes first.
+const PENDING_DELETE_MAX_ATTEMPTS: u32 = 300;
+
+/// An expired segment file still to be deleted.
+#[derive(Debug)]
+struct PendingDelete {
+    path: PathBuf,
+    attempts: u32,
+    since: Option<Instant>,
+}
+
+impl PendingDelete {
+    fn new(path: PathBuf) -> Self {
+        PendingDelete { path, attempts: 0, since: None }
+    }
+}
+
+/// Tries to delete every pending file once; returns those still there. Logs
+/// only a file's first failure and when it is given up on (see
+/// [`PENDING_DELETE_MAX_AGE`]), not every retry.
+fn retry_deletes(pending: Vec<PendingDelete>, now: Instant, delete: &dyn Fn(&Path) -> std::io::Result<()>) -> Vec<PendingDelete> {
+    let mut left = Vec::new();
+    for mut d in pending {
+        let Err(e) = delete(&d.path) else { continue };
+        d.attempts += 1;
+        let since = *d.since.get_or_insert(now);
+        if d.attempts == 1 {
+            tracing::warn!("could not delete expired {:?} (retrying): {e}", d.path);
+        }
+        if d.attempts >= PENDING_DELETE_MAX_ATTEMPTS || now.saturating_duration_since(since) >= PENDING_DELETE_MAX_AGE {
+            tracing::warn!("giving up deleting expired {:?} after {} attempts: {e}", d.path, d.attempts);
+        } else {
+            left.push(d);
+        }
+    }
+    left
 }
 
 async fn kill(child: &mut Option<Child>) {
@@ -627,8 +730,6 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut watchdog = WatchdogState::new(Instant::now());
     let layout = layout_key(&spec);
-    let mut ended_logs: VecDeque<PathBuf> = VecDeque::new();
-    let indexed = |p: &Path| locks::lock(&inner.segments).contains(p);
     // The native grabber's SDR white as requested; a run may fall back to ddagrab.
     let native_white = spec.hdr_sdr_white;
     let mut native = NativeFallback::default();
@@ -641,6 +742,8 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
         // Every input of this run is timed against run_start (see args.rs).
         spec.wallclock_origin_us = unix_micros(run_start);
         let log_path = spec.segment_dir.join(format!("{}ffmpeg.log", spec.segment_prefix));
+        // Cleans up after the run however it ends: stop, restart or a panic.
+        let cleanup = RunCleanup { inner: &inner, dir: spec.segment_dir.clone(), prefix: spec.segment_prefix.clone(), log: log_path.clone() };
         let process_started = Instant::now();
         let mut spawn_error: Option<String> = None;
         let mut exit: Option<String> = None;
@@ -715,8 +818,7 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
                     kill(&mut child).await;
                     drop_grabber(grabber.take()).await;
                     inner.ingest(&mut tailer, run_start, &spec.segment_dir, layout);
-                    clean_ended_run(&spec.segment_dir, &spec.segment_prefix, &indexed);
-                    return;
+                    return; // `cleanup` runs on drop
                 }
                 _ = inner.kill_for_test.notified() => {
                     if let Some(c) = child.as_mut() {
@@ -732,6 +834,9 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
                     #[cfg(test)]
                     if inner.panic_for_test.swap(false, Ordering::SeqCst) {
                         panic!("injected supervision panic (test)");
+                    }
+                    if let Ok(true) = cap_log(&log_path, LOG_MAX_BYTES, LOG_KEEP_BYTES) {
+                        tracing::warn!("run {run}: FFmpeg log over {LOG_MAX_BYTES} bytes; cut back to its end");
                     }
                     let alive = match child.as_mut().map(|c| c.try_wait()) {
                         Some(Ok(None)) => true,
@@ -790,8 +895,7 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
         tracing::warn!("run {run} ended ({} kicks): {next_health:?}", kicks.kicks());
         // Segments closed just before the process died are still indexed.
         inner.ingest(&mut tailer, run_start, &spec.segment_dir, layout);
-        clean_ended_run(&spec.segment_dir, &spec.segment_prefix, &indexed);
-        rotate_run_logs(&mut ended_logs, log_path);
+        drop(cleanup);
         inner.set_health(next_health);
     }
 }
@@ -864,6 +968,7 @@ impl Supervisor {
                 retention: Mutex::new(retention),
                 segments: Arc::new(Mutex::new(SegmentIndex::new(retention))),
                 pending_delete: Mutex::new(Vec::new()),
+                ended_logs: Mutex::new(VecDeque::new()),
                 health: RwLock::new(Health::Idle),
                 events,
                 kill_for_test: Notify::new(),
@@ -1232,6 +1337,9 @@ mod tests {
         .await;
         assert!(failing.is_ok(), "no Failing({SUPERVISION_PANIC_REASON}) after the panic");
         assert_eq!(sup.health(), Health::Failing { reason: SUPERVISION_PANIC_REASON.into() });
+        // The panicked run was cleaned up anyway (its log joined the ring);
+        // the restart is still 1 s away, so nothing else can have added it.
+        assert_eq!(locks::lock(&sup.inner.ended_logs).len(), 1, "panicked run's cleanup skipped");
         // Restarted supervision: its watchdog reports the missing FFmpeg again.
         let after = tokio::time::timeout(s(5), next(&mut rx)).await.expect("supervision did not restart");
         assert!(matches!(&after, Health::Restarting { reason } if reason.contains("could not start FFmpeg")), "{after:?}");
@@ -1331,6 +1439,44 @@ mod tests {
         assert!(kept.exists() && log.exists() && other_seg.exists() && foreign.exists());
         assert!(!partial.exists(), "partial segment of the killed run");
         assert!(!list.exists(), "list CSV of the ended run");
+    }
+
+    #[test]
+    fn undeletable_segments_are_given_up_on() {
+        let t0 = Instant::now();
+        let locked = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let mut pending = vec![PendingDelete::new("a.ts".into())];
+        pending = retry_deletes(pending, t0, &locked);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].attempts, 1);
+        pending = retry_deletes(pending, t0 + Duration::from_secs(2), &locked);
+        assert_eq!(pending.len(), 1, "retried while young");
+        assert!(retry_deletes(pending, t0 + PENDING_DELETE_MAX_AGE, &locked).is_empty(), "dropped once too old");
+
+        let mut pending = vec![PendingDelete::new("b.ts".into())];
+        for _ in 0..PENDING_DELETE_MAX_ATTEMPTS {
+            pending = retry_deletes(pending, t0, &locked);
+        }
+        assert!(pending.is_empty(), "dropped after the attempt cap");
+
+        let ok = |_: &Path| Ok(());
+        assert!(retry_deletes(vec![PendingDelete::new("c.ts".into())], t0, &ok).is_empty());
+    }
+
+    #[test]
+    fn long_log_is_cut_back_while_the_writer_keeps_appending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x_ffmpeg.log");
+        let mut w = append_only(std::fs::File::create(&path).unwrap(), &path).unwrap();
+        w.write_all(&vec![b'a'; 3000]).unwrap();
+        assert!(!cap_log(&path, 4000, 100).unwrap(), "under the cap");
+        w.write_all(&vec![b'b'; 2000]).unwrap();
+        assert!(cap_log(&path, 4000, 100).unwrap());
+        w.write_all(b"after").unwrap();
+        let s = std::fs::read_to_string(&path).unwrap();
+        assert!(s.starts_with("[ClipVault: log passed 4000 bytes"), "{s}");
+        assert!(s.ends_with(&format!("{}after", "b".repeat(100))), "tail kept, writer appends after it: {s}");
+        assert!(!s.contains('\0'), "no gap where the writer's old offset was");
     }
 
     #[test]

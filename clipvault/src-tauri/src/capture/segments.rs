@@ -54,20 +54,37 @@ impl SegmentIndex {
         self.segments.push(seg);
     }
 
-    /// Removes segments with `end < now - retention`; returns their paths.
+    /// Most footage the index keeps, whatever the wall clock says: a step of
+    /// the clock back (NTP) would otherwise keep every segment until the clock
+    /// catches up with the old ones' end times.
+    fn duration_cap(&self) -> Duration {
+        self.retention + self.retention / 2 + Duration::from_secs(10)
+    }
+
+    /// Removes segments with `end < now - retention`, then the earliest
+    /// indexed ones while their total length is over [`Self::duration_cap`]
+    /// (that cap does not depend on `now`); returns their paths.
     pub fn prune(&mut self, now: SystemTime) -> Vec<PathBuf> {
-        let Some(cutoff) = now.checked_sub(self.retention) else {
-            return Vec::new();
-        };
         let mut removed = Vec::new();
-        self.segments.retain(|s| {
-            if s.end < cutoff {
-                removed.push(s.path.clone());
-                false
-            } else {
-                true
-            }
-        });
+        if let Some(cutoff) = now.checked_sub(self.retention) {
+            self.segments.retain(|s| {
+                if s.end < cutoff {
+                    removed.push(s.path.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let len = |s: &Segment| s.end.duration_since(s.start).unwrap_or(Duration::ZERO);
+        let mut total: Duration = self.segments.iter().map(len).sum();
+        let mut excess = 0;
+        // Earliest indexed first: arrival order, as start times may have jumped.
+        while total > self.duration_cap() && excess < self.segments.len() {
+            total -= len(&self.segments[excess]);
+            excess += 1;
+        }
+        removed.extend(self.segments.drain(..excess).map(|s| s.path));
         removed
     }
 
@@ -253,6 +270,25 @@ mod tests {
         assert!(!removed.contains(&PathBuf::from("seg_00000034.ts"))); // end == 70, kept
         assert_eq!(idx.select(t0(), t0() + secs(1000)).segments.len(), 66);
         assert!(idx.prune(now).is_empty());
+    }
+
+    /// The wall clock stepped back an hour: every segment ends "in the
+    /// future", so the time cutoff removes nothing. The length cap still
+    /// bounds the buffer, dropping the earliest indexed segments first.
+    #[test]
+    fn prune_caps_buffer_when_the_clock_steps_back() {
+        let mut idx = SegmentIndex::new(secs(60));
+        for i in 0..200 {
+            idx.push(seg(i, 3600 + i * 2, 2));
+        }
+        let removed = idx.prune(t0() + secs(10));
+        let kept = idx.select(t0(), t0() + secs(100_000)).segments;
+        let total: Duration = kept.iter().map(|s| s.end.duration_since(s.start).unwrap()).sum();
+        assert!(total <= idx.duration_cap(), "{total:?} kept");
+        assert!(total + secs(2) > idx.duration_cap(), "only the excess goes: {total:?}");
+        assert_eq!(removed.len() + kept.len(), 200);
+        assert_eq!(removed[0], PathBuf::from("seg_00000000.ts"), "earliest first");
+        assert_eq!(kept.last().unwrap().index, 199, "newest kept");
     }
 
     #[test]
