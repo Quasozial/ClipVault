@@ -3,6 +3,7 @@ pub mod audio;
 pub mod capture;
 pub mod commands;
 pub mod compress;
+pub mod cs2_gsi;
 pub mod db;
 pub mod disk;
 pub mod events;
