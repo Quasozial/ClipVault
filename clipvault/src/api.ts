@@ -13,7 +13,7 @@ import { reportError } from "./lib/toast";
 
 // ----- payload types (snake_case, as serialized by Rust) -----
 
-export type MarkerKind = "saved" | "goal" | "laugh" | "manual" | "imported";
+export type MarkerKind = "saved" | "goal" | "laugh" | "manual" | "imported" | "kill" | "round_win";
 
 export interface Marker {
   t_s: number;

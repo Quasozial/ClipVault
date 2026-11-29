@@ -7,7 +7,7 @@ import { frameAt, STRIP_FRAMES, useScrubStrip } from "./Scrub";
 import { StarIcon } from "./StarIcon";
 import { Thumb } from "./Thumb";
 
-const MARKER_ORDER: MarkerKind[] = ["goal", "laugh", "manual", "imported"];
+const MARKER_ORDER: MarkerKind[] = ["goal", "kill", "round_win", "laugh", "manual", "imported"];
 
 function markerSummary(clip: Clip) {
   const counts = new Map<MarkerKind, number>();

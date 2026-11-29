@@ -6,7 +6,7 @@ import type { Clip } from "../api";
  */
 
 export type LibrarySort = "newest" | "oldest" | "longest" | "largest" | "markers";
-export type MarkerFacet = "goal" | "laugh" | "manual" | "imported";
+export type MarkerFacet = "goal" | "laugh" | "manual" | "imported" | "kill" | "round_win";
 type Facet = "game" | "markers" | "tags" | "starred";
 
 export interface LibraryFilter {
@@ -106,18 +106,20 @@ export function applyView(all: Clip[], f: LibraryFilter, sort: LibrarySort): Cli
 }
 
 const BASE_MARKERS: MarkerFacet[] = ["goal", "laugh", "manual"];
+/** Listed only when some clip has one (imported clips, CS2 events). */
+const OPTIONAL_MARKERS: MarkerFacet[] = ["kill", "round_win", "imported"];
 
 export function facetCounts(all: Clip[], f: LibraryFilter, topTagCount = 8): Facets {
   const games = new Map<string, number>();
   const markers = new Map<MarkerFacet, number>(BASE_MARKERS.map((k) => [k, 0]));
   const tagCounts = new Map<string, number>();
   let starred = 0;
-  let anyImported = false;
+  const present = new Set<MarkerFacet>();
   for (const c of all) {
     if (!games.has(c.game)) games.set(c.game, 0);
     if (matchesLibraryFilter(c, f, "game")) games.set(c.game, games.get(c.game)! + 1);
     const kinds = new Set(c.markers.map((m) => m.kind));
-    if (kinds.has("imported")) anyImported = true;
+    for (const k of OPTIONAL_MARKERS) if (kinds.has(k)) present.add(k);
     if (matchesLibraryFilter(c, f, "markers")) {
       for (const k of kinds) if (k !== "saved") markers.set(k as MarkerFacet, (markers.get(k as MarkerFacet) ?? 0) + 1);
     }
@@ -126,7 +128,7 @@ export function facetCounts(all: Clip[], f: LibraryFilter, topTagCount = 8): Fac
     }
     if (c.starred && matchesLibraryFilter(c, f, "starred")) starred++;
   }
-  const markerList = [...BASE_MARKERS, ...(anyImported ? (["imported"] as MarkerFacet[]) : [])];
+  const markerList = [...BASE_MARKERS, ...OPTIONAL_MARKERS.filter((k) => present.has(k))];
   const ranked = [...tagCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   const tags = ranked.slice(0, topTagCount);
   for (const sel of f.tags.map((t) => t.toLowerCase())) {

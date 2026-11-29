@@ -21,6 +21,8 @@
   --mk-laugh: #7cc7a6;
   --mk-manual: #8fb1e6;
   --mk-imported: #9a92c9;
+  --mk-kill: #e57373;
+  --mk-round_win: #e8c95a;
 
   --r-s: 6px;
   --r-m: 8px;
@@ -962,6 +964,12 @@ option {
 .chip.mk-imported > svg {
   color: var(--mk-imported);
 }
+.chip.mk-kill > svg {
+  color: var(--mk-kill);
+}
+.chip.mk-round_win > svg {
+  color: var(--mk-round_win);
+}
 select.chip-more {
   height: 28px;
   border-radius: 999px;
@@ -1063,6 +1071,12 @@ select.chip-more {
 }
 .mk-imported {
   color: var(--mk-imported);
+}
+.mk-kill {
+  color: var(--mk-kill);
+}
+.mk-round_win {
+  color: var(--mk-round_win);
 }
 
 .empty {

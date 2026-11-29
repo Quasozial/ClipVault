@@ -6,6 +6,8 @@ export const MARKER_NAMES: Record<MarkerKind, string> = {
   laugh: "Laugh",
   manual: "Manual",
   imported: "Imported",
+  kill: "Kill",
+  round_win: "Round win",
 };
 
 /** Small line glyph per marker kind; colour comes from `.mk-<kind>` in CSS. */
@@ -50,6 +52,20 @@ export function MarkerIcon({ kind, size = 14 }: { kind: MarkerKind; size?: numbe
         <svg {...common}>
           <path d="M8 2v7.5M5 6.8 8 9.8l3-3" />
           <path d="M2.5 10.5V13h11v-2.5" />
+        </svg>
+      );
+    case "kill": // crosshair
+      return (
+        <svg {...common}>
+          <circle cx="8" cy="8" r="4.5" />
+          <path d="M8 1.5v3.5M8 11v3.5M1.5 8H5M11 8h3.5" />
+        </svg>
+      );
+    case "round_win": // trophy
+      return (
+        <svg {...common}>
+          <path d="M5 2.5h6v3.5a3 3 0 0 1-6 0Z" fill="currentColor" fillOpacity={0.3} />
+          <path d="M5 4H3a2 2 0 0 0 2 2.5M11 4h2a2 2 0 0 1-2 2.5M8 9v3M5.5 13.5h5" />
         </svg>
       );
     case "saved": // bookmark

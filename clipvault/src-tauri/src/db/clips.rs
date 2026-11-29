@@ -12,6 +12,9 @@ pub enum MarkerKind {
     Laugh,
     Manual,
     Imported,
+    Kill,
+    #[serde(rename = "round_win")]
+    RoundWin,
 }
 
 impl MarkerKind {
@@ -22,6 +25,8 @@ impl MarkerKind {
             MarkerKind::Laugh => "laugh",
             MarkerKind::Manual => "manual",
             MarkerKind::Imported => "imported",
+            MarkerKind::Kill => "kill",
+            MarkerKind::RoundWin => "round_win",
         }
     }
 
@@ -32,6 +37,8 @@ impl MarkerKind {
             "laugh" => MarkerKind::Laugh,
             "manual" => MarkerKind::Manual,
             "imported" => MarkerKind::Imported,
+            "kill" => MarkerKind::Kill,
+            "round_win" => MarkerKind::RoundWin,
             other => return Err(anyhow!("unknown marker kind {other:?}")),
         })
     }
@@ -438,6 +445,17 @@ mod tests {
     use super::*;
     use crate::db::open_memory;
     use chrono::DateTime;
+
+    #[test]
+    fn marker_kind_roundtrip_new_kinds() {
+        for k in [MarkerKind::Kill, MarkerKind::RoundWin] {
+            assert_eq!(MarkerKind::parse(k.as_str()).unwrap(), k);
+            let json = serde_json::to_string(&k).unwrap();
+            assert_eq!(json, format!("\"{}\"", k.as_str()), "serde and as_str agree");
+        }
+        assert_eq!(MarkerKind::RoundWin.as_str(), "round_win");
+        assert_eq!(MarkerKind::Kill.as_str(), "kill");
+    }
 
     fn sample(id: &str, source: &str, source_id: Option<&str>) -> Clip {
         Clip {

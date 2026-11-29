@@ -126,6 +126,16 @@ describe("facetCounts", () => {
     const withImp = [...all, clip({ markers: [mk("imported")] })];
     expect(facetCounts(withImp, EMPTY_FILTER).markers.map(([k]) => k)).toEqual(["goal", "laugh", "manual", "imported"]);
   });
+  it("lists kill and round win only when some clip has them", () => {
+    const withCs = [...all, clip({ markers: [mk("kill"), mk("round_win")] })];
+    expect(facetCounts(withCs, EMPTY_FILTER).markers).toEqual([
+      ["goal", expect.any(Number)],
+      ["laugh", expect.any(Number)],
+      ["manual", expect.any(Number)],
+      ["kill", 1],
+      ["round_win", 1],
+    ]);
+  });
   it("counts marker kinds within the other filters", () => {
     expect(facetCounts(all, f({ game: "Rocket League" })).markers).toEqual([
       ["goal", 1],
