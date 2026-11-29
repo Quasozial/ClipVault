@@ -76,13 +76,7 @@ pub fn run<S: AsRef<OsStr>>(
     #[cfg(not(windows))]
     let in_job = false;
     on_spawn(child.id(), in_job);
-    let stderr = child.stderr.take().map(|mut s| {
-        std::thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = std::io::Read::read_to_string(&mut s, &mut buf);
-            buf
-        })
-    });
+    let stderr = child.stderr.take().map(|s| std::thread::spawn(move || read_lossy(s)));
     let poll = if priority == Priority::Idle { POLL_IDLE } else { POLL };
     let deadline = Instant::now() + timeout;
     let stopped = loop {
@@ -105,6 +99,14 @@ pub fn run<S: AsRef<OsStr>>(
     let _ = child.kill();
     let _ = child.wait();
     stopped
+}
+
+/// Everything `r` yields as text. FFmpeg's stderr may hold bytes that are
+/// not UTF-8 (file names, device names): `read_to_string` would drop it all.
+fn read_lossy(mut r: impl std::io::Read) -> String {
+    let mut buf = Vec::new();
+    let _ = r.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// [`run`] at normal priority, never busy; `Ok(stderr)` on success, else an
@@ -134,6 +136,13 @@ pub fn describe(ffmpeg: &Path, path: &Path, timeout: Duration) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stderr_with_invalid_utf8_is_kept() {
+        let s = read_lossy(&b"Input #0, \xff\xfe.mp4\nError opening output\n"[..]);
+        assert!(s.starts_with("Input #0, "), "{s}");
+        assert!(s.ends_with("Error opening output\n"), "{s}");
+    }
 
     #[cfg(windows)]
     fn ping(n: &str) -> (std::path::PathBuf, Vec<String>) {
