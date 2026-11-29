@@ -12,18 +12,11 @@ import { applyView, EMPTY_FILTER } from "../lib/libraryView";
 import { getLibraryOrder, navigate } from "../lib/stores";
 import { EXPORT_PRESETS, exportOptions, exportTracks, formatSpeed, frameStep, hasNoPicture, markerJump, SPEEDS, stepSpeed } from "../lib/player";
 import { reportError, toast } from "../lib/toast";
-
-type Meta = { title: string; description: string; tags: string[] };
-
-const metaOf = (c: Clip): Meta => ({ title: c.title, description: c.description, tags: c.tags });
-
-function sameMeta(a: Meta, b: Meta): boolean {
-  return a.title === b.title && a.description === b.description && a.tags.join("\u0000") === b.tags.join("\u0000");
-}
+import { MetaSaver, metaOf, type Meta } from "../lib/metaSave";
+import { FileSwapTracker } from "../lib/fileSwap";
+import { MAX_DRIFT, playsSeparately, resyncTarget, SYNC_TOLERANCE } from "../lib/audioSync";
 
 const VOL_KEY = "clipvault.trackVolume.";
-/** Re-sync a track when it drifts further than this from the video (s). */
-const MAX_DRIFT = 0.12;
 
 function loadVolume(kind: string): number {
   try {
@@ -148,17 +141,13 @@ export function ClipView({ id }: { id: string }) {
   const [volumes, setVolumes] = useState<Record<string, number>>({});
   const [audioFailed, setAudioFailed] = useState(false);
   const audioEls = useRef(new Map<string, HTMLAudioElement>());
-  const separateAudio = Boolean(tracks && tracks.length > 0 && !audioFailed);
+  const separateAudio = playsSeparately(tracks?.length, audioFailed);
   const separate = useRef(separateAudio);
   separate.current = separateAudio;
 
   const [tags, setTags] = useState<string[]>([]);
-  // Metadata the user last committed (`wanted`) and the last the backend
-  // accepted (`saved`). Saves run one at a time and always send all of
-  // `wanted`, so a slow save can never revert a newer edit.
-  const wanted = useRef<Meta | null>(null);
-  const saved = useRef<Meta | null>(null);
-  const saveChain = useRef<Promise<void>>(Promise.resolve());
+  // Metadata saves, one at a time (see lib/metaSave).
+  const meta = useRef(new MetaSaver());
   // Esc in the title field: the blur that follows must not save.
   const titleCancelled = useRef(false);
 
@@ -166,12 +155,12 @@ export function ClipView({ id }: { id: string }) {
     let stale = false;
     setClip(null);
     setLoadError(null);
-    wanted.current = saved.current = null;
+    meta.current.reset(null);
     api.getClip(id).then(
       (c) => {
         if (stale) return;
-        wanted.current = saved.current = metaOf(c);
-        loadedSize.current = c.size;
+        meta.current.reset(metaOf(c));
+        swap.current.loaded(c.size);
         setClip(c);
         setTitle(c.title);
         setDescription(c.description);
@@ -197,19 +186,16 @@ export function ClipView({ id }: { id: string }) {
   // element (new `videoVersion`) loads the file again where it was.
   const [videoVersion, setVideoVersion] = useState(0);
   const resume = useRef<{ t: number; play: boolean } | null>(null);
-  // Size of the file the player has loaded: a new size means the file was
-  // replaced under it.
-  const loadedSize = useRef<number | null>(null);
+  // When the player must release or reload the file (see lib/fileSwap).
+  const swap = useRef(new FileSwapTracker());
   useEffect(() => {
     let live = true;
-    let heard = false;
-    let released = false;
+    const tracker = (swap.current = new FileSwapTracker());
     setCompressStage(null);
     setVideoVersion(0);
     setVideoError(false);
     setNoPicture(false);
     resume.current = null;
-    loadedSize.current = null;
     // A fresh element loads the file again where the old one was.
     const reload = () => {
       const v = videoRef.current;
@@ -228,11 +214,10 @@ export function ClipView({ id }: { id: string }) {
       // restored in the background. A save in flight keeps the user's text;
       // otherwise the new metadata becomes what the next edit builds on, so
       // it does not send the old title and tags back.
-      const editing = wanted.current !== saved.current;
+      const editing = meta.current.editing;
       setClip((old) => mergeClipUpdate(old, c, editing));
-      const prev = saved.current;
-      if (prev && !editing) {
-        wanted.current = saved.current = metaOf(c);
+      const prev = meta.current.adopt(metaOf(c));
+      if (prev) {
         // Text typed but not yet committed stays.
         setTitle((cur) => (cur === prev.title ? c.title : cur));
         setDescription((cur) => (cur === prev.description ? c.description : cur));
@@ -241,29 +226,25 @@ export function ClipView({ id }: { id: string }) {
       // The swap usually succeeds while the player still has the file open
       // (no `swapping` stage): the old element would read the new file with
       // the old one's layout and fail.
-      const before = loadedSize.current;
-      loadedSize.current = c.size;
-      if (before !== null && before !== c.size && !released) reload();
+      if (tracker.clipUpdated(c.size)) reload();
     });
     const offStage = on("compress-status", (s) => {
       if (s.id !== id) return;
-      heard = true;
       setCompressStage(s.stage);
       const v = videoRef.current;
-      if (s.stage === "swapping" && !released && v) {
-        released = true;
+      const action = tracker.stage(s.stage, Boolean(v));
+      if (action === "release" && v) {
         resume.current = { t: v.currentTime, play: !v.paused };
         v.pause();
         v.removeAttribute("src");
         v.load();
-      } else if (s.stage === null && released) {
-        released = false;
+      } else if (action === "reload") {
         reload();
       }
     });
     api.compressStatus(id).then(
       // An event that arrived meanwhile is newer than this answer.
-      (stage) => live && !heard && setCompressStage(stage),
+      (stage) => live && tracker.initialStatusApplies() && setCompressStage(stage),
       () => {},
     );
     return () => {
@@ -306,7 +287,8 @@ export function ClipView({ id }: { id: string }) {
     const v = videoRef.current;
     if (!v || !separate.current) return;
     for (const a of audioEls.current.values()) {
-      if (Math.abs(a.currentTime - v.currentTime) > 0.02) a.currentTime = v.currentTime;
+      const t = resyncTarget(a.currentTime, v.currentTime, SYNC_TOLERANCE);
+      if (t !== null) a.currentTime = t;
       if (play) a.play().catch(() => {});
       else a.pause();
     }
@@ -363,7 +345,8 @@ export function ClipView({ id }: { id: string }) {
       setCurrent(v.currentTime);
       if (separate.current && !v.paused) {
         for (const a of audioEls.current.values()) {
-          if (Math.abs(a.currentTime - v.currentTime) > MAX_DRIFT) a.currentTime = v.currentTime;
+          const t = resyncTarget(a.currentTime, v.currentTime, MAX_DRIFT);
+          if (t !== null) a.currentTime = t;
         }
       }
       raf = requestAnimationFrame(tick);
@@ -495,36 +478,27 @@ export function ClipView({ id }: { id: string }) {
   const clipId = clip?.id;
   const saveMeta = useCallback(
     (next: Partial<Meta>) => {
-      const base = wanted.current;
-      if (!clipId || !base) return;
-      const want = { ...base, ...next };
-      if (sameMeta(want, base)) return;
-      wanted.current = want;
-      if (next.tags) setTags(next.tags);
-      const run = saveChain.current.then(async () => {
-        try {
-          const c = await api.updateClipMeta(clipId, want.title, want.description, want.tags);
-          saved.current = metaOf(c);
+      if (!clipId) return;
+      const committed = meta.current.commit(next, {
+        send: (w) => api.updateClipMeta(clipId, w.title, w.description, w.tags),
+        saved: (c, latest, want) => {
           if (next.title !== undefined) setTitleError(null);
           // A newer edit is queued: its response updates the view.
-          if (wanted.current !== want) return;
-          wanted.current = saved.current;
+          if (!latest) return;
           setClip(c);
           // Show the stored (normalised) text, unless the user typed on meanwhile.
           setTitle((cur) => (cur === want.title ? c.title : cur));
           setDescription((cur) => (cur === want.description ? c.description : cur));
           setTags(c.tags);
-        } catch (e) {
-          if (wanted.current === want && saved.current) {
-            wanted.current = saved.current;
-            setTags(saved.current.tags);
-          }
+        },
+        failed: (e, rollback) => {
+          if (rollback) setTags(rollback.tags);
           const msg = e instanceof Error ? e.message : String(e);
           if (next.title !== undefined) setTitleError(msg);
           else reportError("Could not save changes", e);
-        }
+        },
       });
-      saveChain.current = run;
+      if (committed && next.tags) setTags(next.tags);
     },
     [clipId],
   );
@@ -697,7 +671,7 @@ export function ClipView({ id }: { id: string }) {
               if (e.key === "Enter") e.currentTarget.blur();
               if (e.key === "Escape") {
                 titleCancelled.current = true;
-                setTitle(wanted.current?.title ?? clip.title);
+                setTitle(meta.current.wanted?.title ?? clip.title);
                 setTitleError(null);
               }
             }}
