@@ -94,6 +94,27 @@ const SELECT: &str = "SELECT c.id, c.title, c.description, c.path, g.name, c.rec
 
 pub fn insert(conn: &Connection, clip: &Clip) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
+    insert_rows(&tx, clip)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Inserts `clip`, replacing the native row a rescan may have added for the
+/// same file, in one transaction: if the insert fails the old row stays.
+/// Returns the id of the replaced row.
+pub fn replace_native(conn: &Connection, clip: &Clip) -> Result<Option<String>> {
+    let tx = conn.unchecked_transaction()?;
+    let old = id_by_path(&tx, &clip.path)?;
+    if let Some(old) = &old {
+        delete_rows(&tx, old)?;
+    }
+    insert_rows(&tx, clip)?;
+    tx.commit()?;
+    Ok(old)
+}
+
+/// The inserts of [`insert`], inside the caller's transaction.
+fn insert_rows(tx: &Connection, clip: &Clip) -> Result<()> {
     tx.execute("INSERT OR IGNORE INTO games (name) VALUES (?1)", [&clip.game])?;
     let game_id: i64 =
         tx.query_row("SELECT id FROM games WHERE name = ?1", [&clip.game], |r| r.get(0))?;
@@ -130,7 +151,6 @@ pub fn insert(conn: &Connection, clip: &Clip) -> Result<()> {
             params![clip.id, m.t_s, m.kind.as_str(), m.label],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -461,6 +481,23 @@ mod tests {
         assert_eq!((a.size, a.original_size, a.compressed), (400, Some(1000), true));
         let b = get(&conn, "b").unwrap().unwrap();
         assert_eq!((b.size, b.original_size, b.compressed), (1000, None, true));
+    }
+
+    #[test]
+    fn replace_native_swaps_row_and_keeps_old_on_failure() {
+        let conn = open_memory().unwrap();
+        insert(&conn, &sample("rescanned", "native", None)).unwrap();
+        let mut other = sample("taken", "native", None);
+        other.path = r"E:\GameClips\other.mp4".into();
+        insert(&conn, &other).unwrap();
+        // The insert fails (id already used): the delete is rolled back with it.
+        assert!(replace_native(&conn, &sample("taken", "native", None)).is_err());
+        assert!(get(&conn, "rescanned").unwrap().is_some(), "old row kept");
+        assert_eq!(get(&conn, "taken").unwrap().unwrap().path, other.path);
+        // Success: the save's row replaces the rescanned one.
+        assert_eq!(replace_native(&conn, &sample("saved", "native", None)).unwrap().as_deref(), Some("rescanned"));
+        assert!(get(&conn, "rescanned").unwrap().is_none());
+        assert_eq!(get(&conn, "saved").unwrap().unwrap().markers.len(), 2);
     }
 
     #[test]

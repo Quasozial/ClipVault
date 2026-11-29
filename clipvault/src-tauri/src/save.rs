@@ -291,11 +291,10 @@ impl SaveService {
             let conn = locks::lock(&db);
             // A rescan may have picked the new file up first; this save's
             // row (with markers and the real title) replaces that one.
-            if let Some(old) = clips::id_by_path(&conn, &row.path)? {
-                tracing::info!("replacing rescanned row {old} for {}", row.path.display());
-                clips::delete_rows(&conn, &old)?;
+            if let Some(old) = clips::replace_native(&conn, &row)? {
+                tracing::info!("replaced rescanned row {old} for {}", row.path.display());
             }
-            clips::insert(&conn, &row)
+            Ok::<_, anyhow::Error>(())
         })
             .await
             .map_err(|e| format!("internal error: {e}"))?
