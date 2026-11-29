@@ -21,7 +21,7 @@ use crate::settings::{Encoder, GameCapture, Settings};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -38,7 +38,6 @@ struct AudioLayout {
 }
 
 static PIPE_GEN: AtomicU64 = AtomicU64::new(0);
-
 impl AudioLayout {
     fn create(plan: Vec<(SourceKind, &'static str)>, levels: &mpsc::Sender<Level>) -> anyhow::Result<AudioLayout> {
         let generation = PIPE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -79,9 +78,10 @@ pub struct CaptureController {
     game_exes: Option<Vec<String>>,
     /// ddagrab output in use by the running capture.
     output_idx: Option<u32>,
-    /// Set after FFmpeg could not open the selected output; cleared by a
-    /// capture-relevant settings change.
-    force_primary: bool,
+    /// Set after FFmpeg could not open the selected output; cleared by a new
+    /// target, a capture-relevant settings change, or the wanted output being
+    /// listed again (see [`PrimaryFallback`]).
+    force_primary: PrimaryFallback,
     /// Video encoders this PC can run, best first (empty: unknown).
     encoders: Vec<Encoder>,
     /// Encoder notices already shown (once per process each).
@@ -117,7 +117,7 @@ impl CaptureController {
             target: CaptureTarget::None,
             game_exes: None,
             output_idx: None,
-            force_primary: false,
+            force_primary: PrimaryFallback::default(),
             encoders,
             notices_shown: Vec::new(),
             hevc_playable,
@@ -166,6 +166,8 @@ impl CaptureController {
     pub async fn set_target(&mut self, t: CaptureTarget, s: &Settings, games: &[Game]) {
         self.target = t.clone();
         self.game_exes = game_window_for(&t, games);
+        // A new target picks its own monitor; an old output blip must not pin it.
+        self.force_primary.clear();
         self.stop_rl();
         if t == CaptureTarget::None {
             self.stop().await;
@@ -179,19 +181,22 @@ impl CaptureController {
 
     /// Restart for a capture-relevant settings change (no-op while idle).
     pub async fn settings_changed(&mut self, s: &Settings) {
-        self.force_primary = false;
+        self.force_primary.clear();
         if self.target != CaptureTarget::None {
             self.start(s).await;
         }
     }
 
     /// Game window moved to another monitor (or appeared after capture
-    /// started): restart on that monitor. Called on every watcher tick.
+    /// started): restart on that monitor. Also leaves the primary-monitor
+    /// fallback once the wanted output is listed again. Called on every
+    /// watcher tick.
     pub async fn recheck_game_monitor(&mut self, s: &Settings) {
-        let CaptureTarget::Game { pid, .. } = &self.target else { return };
-        if self.force_primary {
+        if self.force_primary.active() {
+            self.recheck_forced_primary(s).await;
             return;
         }
+        let CaptureTarget::Game { pid, .. } = &self.target else { return };
         let (Some(current), Some(id)) = (self.output_idx, window_monitor(*pid)) else { return };
         let Ok(displays) = list_displays() else { return };
         let Some(d) = displays.iter().find(|d| d.id.eq_ignore_ascii_case(&id)) else { return };
@@ -201,10 +206,29 @@ impl CaptureController {
         }
     }
 
+    /// Recording the primary after an output went missing: once the wanted
+    /// output is listed again (and the fallback is old enough not to flap),
+    /// restart on it.
+    async fn recheck_forced_primary(&mut self, s: &Settings) {
+        let wanted = match &self.target {
+            CaptureTarget::Game { pid, .. } => window_monitor(*pid),
+            CaptureTarget::Desktop => s.monitor_id.clone(),
+            CaptureTarget::None => return,
+        };
+        let Some(id) = wanted else { return };
+        let Ok(displays) = list_displays() else { return };
+        let back = displays.iter().any(|d| d.id.eq_ignore_ascii_case(&id) && Some(d.output_idx) != self.output_idx);
+        if self.force_primary.retry_due(Instant::now(), back) {
+            tracing::info!("monitor {id} available again: leaving the primary-monitor fallback");
+            self.force_primary.clear();
+            self.start(s).await;
+        }
+    }
+
     /// FFmpeg reported that the selected output cannot be enumerated: fall back
     /// to the primary monitor once (toast) and restart.
     pub async fn output_missing(&mut self, s: &Settings) {
-        if self.target == CaptureTarget::None || self.force_primary {
+        if self.target == CaptureTarget::None || self.force_primary.active() {
             return;
         }
         let primary = primary_output();
@@ -212,7 +236,7 @@ impl CaptureController {
             return; // already on the primary; the watchdog keeps retrying
         }
         tracing::warn!("output {:?} not available; falling back to primary output {primary}", self.output_idx);
-        self.force_primary = true;
+        self.force_primary.force(Instant::now());
         self.ui.toast(APP_TITLE, "Selected monitor not available – recording primary monitor");
         self.start(s).await;
     }
@@ -235,10 +259,10 @@ impl CaptureController {
             _ => (s.monitor_id.clone(), true),
         };
         let (display, fell_back) = resolve_display(&displays, wanted.as_deref());
-        let output_idx = if self.force_primary { primary_output() } else { display.output_idx };
+        let output_idx = if self.force_primary.active() { primary_output() } else { display.output_idx };
         // The monitor actually captured (differs from `display` when forced to primary).
         let display = displays.iter().find(|d| d.output_idx == output_idx).cloned().unwrap_or(display);
-        if fell_back && desktop && !self.force_primary {
+        if fell_back && desktop && !self.force_primary.active() {
             self.ui.toast(APP_TITLE, "Selected monitor not found – recording primary");
         }
         // b. Audio: keep pipes and sources while the layout is unchanged.
@@ -350,6 +374,37 @@ impl CaptureController {
     }
 }
 
+/// Minimum time on the primary-monitor fallback before the wanted output is
+/// tried again, so an output that is listed but cannot be opened does not
+/// flip capture back and forth every watcher tick.
+const FORCE_PRIMARY_RETRY: Duration = Duration::from_secs(30);
+
+/// Primary-monitor fallback after FFmpeg could not open the selected output.
+#[derive(Debug, Default)]
+struct PrimaryFallback {
+    since: Option<Instant>,
+}
+
+impl PrimaryFallback {
+    fn force(&mut self, now: Instant) {
+        self.since = Some(now);
+    }
+
+    fn clear(&mut self) {
+        self.since = None;
+    }
+
+    fn active(&self) -> bool {
+        self.since.is_some()
+    }
+
+    /// Leave the fallback: the wanted output is listed again (`wanted_back`)
+    /// and the fallback is at least [`FORCE_PRIMARY_RETRY`] old.
+    fn retry_due(&self, now: Instant, wanted_back: bool) -> bool {
+        wanted_back && self.since.is_some_and(|t| now.saturating_duration_since(t) >= FORCE_PRIMARY_RETRY)
+    }
+}
+
 /// Whether pipes and audio sources must be (re)created for `plan`: the layout
 /// changed, or there is none because the last setup failed (so a failed setup
 /// is retried on every capture start).
@@ -414,6 +469,21 @@ mod tests {
         assert_eq!(sdr_white(false, 3000), 1.0, "level only applies with HDR on");
         assert_eq!(sdr_white(true, 3000), 3.0);
         assert_eq!(sdr_white(true, 0), 2.5);
+    }
+
+    #[test]
+    fn primary_fallback_is_left_when_the_output_returns() {
+        let t0 = Instant::now();
+        let mut f = PrimaryFallback::default();
+        assert!(!f.active());
+        assert!(!f.retry_due(t0, true), "not forced => nothing to retry");
+        f.force(t0);
+        assert!(f.active());
+        assert!(!f.retry_due(t0 + FORCE_PRIMARY_RETRY, false), "output still missing => stay on primary");
+        assert!(!f.retry_due(t0 + Duration::from_secs(2), true), "too soon => no flapping");
+        assert!(f.retry_due(t0 + FORCE_PRIMARY_RETRY, true), "output back => try it again");
+        f.clear();
+        assert!(!f.active(), "new target / settings change clears the fallback");
     }
 
     #[test]
