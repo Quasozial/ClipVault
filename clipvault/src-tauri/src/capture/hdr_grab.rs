@@ -50,8 +50,18 @@ pub const PIPE_LATENCY_FRAMES: u32 = 1;
 /// Frames are written this long before their tick's epoch boundary, so the
 /// read time FFmpeg stamps rounds to that boundary even with a few ms of jitter.
 const WRITE_LEAD: Duration = Duration::from_millis(3);
-/// Pipe queue bound (~0.5 s at 60 fps).
+/// Pipe queue bound in frames (~0.5 s at 60 fps) ...
 const QUEUE_FRAMES: usize = 30;
+/// ... and in bytes: about 0.5 s of 1080p60 NV12. Larger frames get fewer
+/// slots (2160p: 8, not the ~370 MB that 30 would take), never below
+/// [`QUEUE_MIN_FRAMES`].
+const QUEUE_BYTES: usize = 96 * 1024 * 1024;
+const QUEUE_MIN_FRAMES: usize = 4;
+
+/// Frames the pipe queue holds for frames of `frame_bytes`.
+fn queue_cap(frame_bytes: usize) -> usize {
+    (QUEUE_BYTES / frame_bytes.max(1)).clamp(QUEUE_MIN_FRAMES, QUEUE_FRAMES)
+}
 
 #[derive(Debug, Clone)]
 pub struct HdrGrabConfig {
@@ -130,6 +140,8 @@ struct PipeShared {
 struct FramePipe {
     shared: Arc<PipeShared>,
     thread: Option<JoinHandle<()>>,
+    /// Queue bound in frames ([`queue_cap`]).
+    cap: usize,
 }
 
 impl FramePipe {
@@ -150,7 +162,7 @@ impl FramePipe {
         let thread = std::thread::Builder::new()
             .name(format!("pipe-{name}"))
             .spawn(move || serve_frames(&label, wide, buffer, first, &sh))?;
-        Ok(FramePipe { shared, thread: Some(thread) })
+        Ok(FramePipe { shared, thread: Some(thread), cap: queue_cap(frame_bytes) })
     }
 
     /// Queue a frame; dropped while no client is connected. Never blocks.
@@ -160,7 +172,7 @@ impl FramePipe {
             return;
         }
         let mut q = crate::locks::lock(&sh.queue);
-        if q.len() >= QUEUE_FRAMES {
+        while q.len() >= self.cap {
             q.pop_front();
             sh.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -1008,6 +1020,18 @@ fn cursor_rgba(kind: u32, w: u32, h: u32, pitch: u32, buf: &[u8]) -> Option<(Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipe_queue_is_bounded_by_bytes() {
+        let nv12 = |w: usize, h: usize| w * h * 3 / 2;
+        assert_eq!(queue_cap(nv12(1280, 720)), QUEUE_FRAMES, "small frames: frame bound");
+        assert_eq!(queue_cap(nv12(1920, 1080)), QUEUE_FRAMES);
+        let uhd = queue_cap(nv12(3840, 2160));
+        assert!(uhd * nv12(3840, 2160) <= QUEUE_BYTES, "2160p stays within the byte bound ({uhd} frames)");
+        assert!(uhd >= QUEUE_MIN_FRAMES);
+        assert_eq!(queue_cap(nv12(7680, 4320)), QUEUE_MIN_FRAMES, "never fewer than the minimum");
+        assert_eq!(queue_cap(0), QUEUE_FRAMES);
+    }
 
     #[cfg(windows)]
     #[test]
