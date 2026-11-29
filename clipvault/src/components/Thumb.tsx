@@ -5,6 +5,8 @@ import { reportError } from "../lib/toast";
 /** Resolved thumbnail paths by clip id (`null` = could not be made). Lives for the session. */
 const cache = new Map<string, string | null>();
 let reportedFailure = false;
+/** How long a card must stay in view before its thumbnail is requested. */
+const THUMB_DWELL_MS = 150;
 
 /**
  * Clip thumbnail. Asks the backend (`ensure_thumbnail`, one FFmpeg at a time)
@@ -34,31 +36,43 @@ export function Thumb({ clip, root }: { clip: Clip; root: Element | null }) {
     const el = ref.current;
     if (!el) return;
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const request = () => {
+      io.disconnect();
+      api.ensureThumbnail(clip.id).then(
+        (p) => {
+          cache.set(clip.id, p);
+          if (!cancelled) setPath(p);
+        },
+        (e) => {
+          cache.set(clip.id, null);
+          if (!cancelled) setPath(null);
+          // Once per session: every card failing the same way would flood the toasts.
+          if (!reportedFailure) {
+            reportedFailure = true;
+            reportError("Could not load thumbnails", e);
+          }
+        },
+      );
+    };
+    // Only a card that stays in view asks: scrolling fast through a big
+    // library must not queue an FFmpeg run for every card flying past.
     const io = new IntersectionObserver(
       (entries) => {
-        if (!entries.some((e) => e.isIntersecting)) return;
-        io.disconnect();
-        api.ensureThumbnail(clip.id).then(
-          (p) => {
-            cache.set(clip.id, p);
-            if (!cancelled) setPath(p);
-          },
-          (e) => {
-            cache.set(clip.id, null);
-            if (!cancelled) setPath(null);
-            // Once per session: every card failing the same way would flood the toasts.
-            if (!reportedFailure) {
-              reportedFailure = true;
-              reportError("Could not load thumbnails", e);
-            }
-          },
-        );
+        const visible = entries[entries.length - 1]?.isIntersecting ?? false;
+        if (visible && timer === undefined) {
+          timer = setTimeout(request, THUMB_DWELL_MS);
+        } else if (!visible && timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
       },
       { root, rootMargin: "100px 0px" },
     );
     io.observe(el);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
       io.disconnect();
     };
   }, [clip.id, path, root]);
