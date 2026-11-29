@@ -15,8 +15,11 @@
 //!   applies on the next tick with no grace. A game starting while Desktop is
 //!   active switches immediately.
 //! - The first tick always returns `Some(target)`.
-//! - A pid-only change of the same game is NOT reported (the supervisor does
-//!   not need a restart); the stored pid is still updated internally.
+//! - A pid-only change of the same game is NOT reported by `tick` (the
+//!   supervisor does not need a restart); the new pid is available from
+//!   `GameWatcher::target` so the capture follows the game's window.
+//! - With several matching processes (Easy Anti-Cheat bootstrap and game),
+//!   the real game exe wins over the `_eac.exe` bootstrap.
 
 use crate::db::games::Game;
 use std::path::Path;
@@ -103,13 +106,19 @@ pub fn game_exes(g: &Game) -> Vec<String> {
     v
 }
 
-/// pid of the first running process matching `g`, if any.
+/// pid of the first running process matching `g`, if any. The real game exe
+/// wins over an Easy Anti-Cheat bootstrap (`*_eac.exe`): only the game owns
+/// the window that capture follows.
 fn find_running(g: &Game, running: &[(u32, String)]) -> Option<u32> {
     if !g.enabled {
         return None;
     }
     let exes = game_exes(g);
-    running.iter().find(|(_, n)| exes.iter().any(|e| e == n)).map(|(p, _)| *p)
+    running
+        .iter()
+        .filter(|(_, n)| exes.iter().any(|e| e == n))
+        .min_by_key(|(_, n)| n.ends_with("_eac.exe"))
+        .map(|(p, _)| *p)
 }
 
 fn same_target(a: &CaptureTarget, b: &CaptureTarget) -> bool {
@@ -136,6 +145,12 @@ impl Default for GameWatcher {
 impl GameWatcher {
     pub fn new() -> Self {
         Self { active: None, gone_since: None, current: None }
+    }
+
+    /// The current target as of the last tick, with the active game's latest
+    /// pid (a pid-only change is not reported by [`GameWatcher::tick`]).
+    pub fn target(&self) -> Option<&CaptureTarget> {
+        self.current.as_ref()
     }
 
     /// Returns `Some` only when the target changed (always on the first tick).
@@ -236,6 +251,24 @@ mod tests {
         assert_eq!(r, Some(g("Rocket League", 7)));
     }
 
+    /// The bootstrap may be matched first; once the game runs, its pid wins
+    /// (silently: same game, no restart) and is kept over the bootstrap.
+    #[test]
+    fn real_game_exe_preferred_over_eac_bootstrap() {
+        let t0 = Instant::now();
+        let games = [game(1, "Rocket League", &["rocketleague_eac.exe"], true)];
+        let mut w = GameWatcher::new();
+        let both = procs(&[(7, "rocketleague_eac.exe"), (42, "rocketleague.exe")]);
+        assert_eq!(w.tick(t0, &games, false, &both), Some(g("Rocket League", 42)));
+
+        let mut w = GameWatcher::new();
+        assert_eq!(w.tick(t0, &games, false, &procs(&[(7, "rocketleague_eac.exe")])), Some(g("Rocket League", 7)));
+        assert_eq!(w.tick(t0 + s(2), &games, false, &both), None, "same game: no restart");
+        assert_eq!(w.target(), Some(&g("Rocket League", 42)));
+        assert_eq!(w.tick(t0 + s(4), &games, false, &procs(&[(42, "rocketleague.exe")])), None);
+        assert_eq!(w.target(), Some(&g("Rocket League", 42)));
+    }
+
     #[test]
     fn detects_enabled_game() {
         let mut w = GameWatcher::new();
@@ -282,6 +315,7 @@ mod tests {
         w.tick(t0, &games, false, &procs(&[(42, "rocketleague.exe")]));
         assert_eq!(w.tick(t0 + s(2), &games, false, &procs(&[])), None);
         assert_eq!(w.tick(t0 + s(6), &games, false, &procs(&[(77, "rocketleague.exe")])), None);
+        assert_eq!(w.target(), Some(&g("RL", 77)), "the new pid is available to follow the window");
         // grace was reset: gone again at +8, still held at +17, released at +18
         assert_eq!(w.tick(t0 + s(8), &games, false, &procs(&[])), None);
         assert_eq!(w.tick(t0 + s(17), &games, false, &procs(&[])), None);

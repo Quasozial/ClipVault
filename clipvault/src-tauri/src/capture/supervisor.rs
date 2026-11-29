@@ -78,6 +78,16 @@ const LIST_POLL: Duration = Duration::from_millis(250);
 /// FFmpeg logs of ended runs kept per session (the newest), for diagnosis.
 pub const KEEP_RUN_LOGS: usize = 10;
 const WATCHDOG_TICK: Duration = Duration::from_secs(1);
+/// How long a run waits for the native grabber to start (normally well under
+/// a second). Its setup can hang (a hung GPU, the window capture consent);
+/// after this the run fails and the stuck thread is left behind (pipe names
+/// are unique per run).
+const GRABBER_START_WAIT: Duration = Duration::from_secs(20);
+/// How long stopping the native grabber may take before its thread is left behind.
+const GRABBER_STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long `start`/`stop` wait for the old supervision task (which itself
+/// waits up to [`GRABBER_STOP_WAIT`]) before leaving it behind.
+const SUPERVISION_STOP_WAIT: Duration = Duration::from_secs(8);
 /// `CREATE_NO_WINDOW`: no console window flashes up for FFmpeg.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -125,6 +135,12 @@ impl WatchdogState {
         self.failing
     }
 
+    /// The caller restarted FFmpeg on purpose (not a failure): the new
+    /// process gets its start grace, no restart is counted.
+    pub fn on_planned_restart(&mut self, now: Instant) {
+        self.process_started = now;
+    }
+
     pub fn on_tick(&mut self, now: Instant, last_segment: Option<Instant>, process_alive: bool) -> WatchdogAction {
         if self.failing && last_segment.is_some_and(|t| t > self.process_started) {
             self.failing = false;
@@ -159,6 +175,42 @@ impl WatchdogState {
         } else {
             WatchdogAction::Restart(reason)
         }
+    }
+}
+
+/// First wait before the native grabber is tried again after it could not
+/// start on an SDR desktop (recording meanwhile with ddagrab); doubles with
+/// every further failure up to [`NATIVE_RETRY_MAX`].
+pub const NATIVE_RETRY: Duration = Duration::from_secs(60);
+pub const NATIVE_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
+
+/// When an SDR desktop capture whose native grabber failed to start uses the
+/// native grabber again. A failure only moves the runs until the backoff ends
+/// to ddagrab, never the rest of the capture.
+#[derive(Debug, Default)]
+pub struct NativeFallback {
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl NativeFallback {
+    /// Whether a run starting now uses the native grabber.
+    pub fn use_native(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    /// The native grabber could not start: ddagrab until the backoff ends.
+    /// Returns the backoff.
+    pub fn on_failure(&mut self, now: Instant) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let wait = NATIVE_RETRY.saturating_mul(1 << (self.failures - 1).min(10)).min(NATIVE_RETRY_MAX);
+        self.retry_at = Some(now + wait);
+        wait
+    }
+
+    /// The native grabber started: the backoff starts over.
+    pub fn on_started(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -423,6 +475,8 @@ fn unix_micros(t: SystemTime) -> i64 {
 }
 
 fn spawn_ffmpeg(ffmpeg: &Path, spec: &CaptureSpec) -> std::io::Result<Child> {
+    // The buffer folder may have been deleted since the start's wipe created it.
+    std::fs::create_dir_all(&spec.segment_dir)?;
     let log_path = spec.segment_dir.join(format!("{}ffmpeg.log", spec.segment_prefix));
     let log = std::fs::File::create(&log_path)?;
     let mut cmd = Command::new(ffmpeg);
@@ -575,6 +629,9 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
     let layout = layout_key(&spec);
     let mut ended_logs: VecDeque<PathBuf> = VecDeque::new();
     let indexed = |p: &Path| locks::lock(&inner.segments).contains(p);
+    // The native grabber's SDR white as requested; a run may fall back to ddagrab.
+    let native_white = spec.hdr_sdr_white;
+    let mut native = NativeFallback::default();
 
     loop {
         run += 1;
@@ -591,25 +648,42 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
         // Our own grabber feeds FFmpeg; its pipe must listen before FFmpeg
         // opens it. It never needs a desktop kick.
         let mut grabber: Option<HdrGrabber> = None;
+        // A ddagrab fallback holds only until its backoff ends.
+        spec.hdr_sdr_white = native_white.filter(|_| native.use_native(Instant::now()));
         if let Some(cfg) = hdr_grab_config(&spec) {
             let events = inner.events.clone();
             let notice: crate::capture::hdr_grab::Notice = Arc::new(move |m| {
                 let _ = events.send(SupervisorEvent::Notice(m));
             });
-            let failed = match tokio::task::spawn_blocking(move || HdrGrabber::start(cfg, notice)).await {
-                Ok(Ok(g)) => {
+            // Raced against stop and bounded: a hung setup must not block the
+            // control loop. A start that still finishes later drops (stops)
+            // its grabber on its own.
+            let start = tokio::task::spawn_blocking(move || HdrGrabber::start(cfg, notice));
+            let started = tokio::select! {
+                _ = stop.cancelled() => return,
+                r = tokio::time::timeout(GRABBER_START_WAIT, start) => r,
+            };
+            let failed = match started {
+                Ok(Ok(Ok(g))) => {
                     grabber = Some(g);
+                    native.on_started();
                     None
                 }
-                Ok(Err(e)) => Some(format!("{e:#}")),
-                Err(e) => Some(e.to_string()),
+                Ok(Ok(Err(e))) => Some(format!("{e:#}")),
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some(format!("native capture did not start within {} s", GRABBER_START_WAIT.as_secs())),
             };
             if let Some(e) = failed {
                 match grab_failure(&spec, &e) {
                     GrabFailure::Ddagrab => {
                         // SDR desktop: ddagrab gives the same picture. Stay on
-                        // it for this capture rather than failing again every run.
-                        tracing::warn!("native capture could not start ({e}); recording with ddagrab");
+                        // it for a while rather than failing again every run,
+                        // then try the native grabber again.
+                        let wait = native.on_failure(Instant::now());
+                        tracing::warn!(
+                            "native capture could not start ({e}); recording with ddagrab, retrying native in {} s",
+                            wait.as_secs()
+                        );
                         spec.hdr_sdr_white = None;
                     }
                     GrabFailure::Fail(reason) => {
@@ -620,6 +694,8 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
             }
         }
         let uses_ddagrab = spec.video_source == VideoSource::Ddagrab && spec.hdr_sdr_white.is_none();
+        // Recording with ddagrab only because the native grabber failed.
+        let on_fallback = uses_ddagrab && native_white.is_some();
         let mut child = if spawn_error.is_some() {
             None
         } else {
@@ -687,6 +763,13 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
                             }
                         }
                     }
+                    // A working ddagrab fallback whose backoff ended: end this
+                    // run on purpose so the next one tries the native grabber.
+                    if on_fallback && alive && native.use_native(now) && last_segment.is_some_and(|t| t > process_started) {
+                        tracing::info!("run {run}: retrying native capture instead of ddagrab");
+                        watchdog.on_planned_restart(now);
+                        break Health::Recording;
+                    }
                     match watchdog.on_tick(now, last_segment, alive) {
                         WatchdogAction::None => {}
                         WatchdogAction::Restart(reason) => break Health::Restarting { reason },
@@ -748,14 +831,18 @@ fn hdr_grab_config(spec: &CaptureSpec) -> Option<HdrGrabConfig> {
     })
 }
 
-/// Stops a grabber (joins its threads) off the async workers.
+/// Stops a grabber (joins its threads) off the async workers, waiting at most
+/// [`GRABBER_STOP_WAIT`] (a hung GPU call would otherwise block supervision).
 async fn drop_grabber(g: Option<HdrGrabber>) {
     if let Some(g) = g {
         let dropped = g.dropped_frames();
         if dropped > 0 {
             tracing::warn!("native capture: {dropped} frames dropped because FFmpeg read too slowly");
         }
-        let _ = tokio::task::spawn_blocking(move || drop(g)).await;
+        let join = tokio::task::spawn_blocking(move || drop(g));
+        if tokio::time::timeout(GRABBER_STOP_WAIT, join).await.is_err() {
+            tracing::warn!("native capture did not stop within {} s; leaving its thread behind", GRABBER_STOP_WAIT.as_secs());
+        }
     }
 }
 
@@ -825,7 +912,11 @@ impl Supervisor {
     async fn shutdown(task: &mut Option<(CancellationToken, JoinHandle<()>)>) {
         if let Some((stop, handle)) = task.take() {
             stop.cancel();
-            let _ = handle.await;
+            // Bounded: the control loop calls this. A task still stuck is left
+            // behind (cancelled; its files are its own run's).
+            if tokio::time::timeout(SUPERVISION_STOP_WAIT, handle).await.is_err() {
+                tracing::warn!("capture supervision did not stop within {} s; leaving it behind", SUPERVISION_STOP_WAIT.as_secs());
+            }
         }
     }
 
@@ -883,6 +974,42 @@ mod tests {
         let seg = Some(t0 + s(2));
         assert_eq!(w.on_tick(t0 + s(6), seg, true), WatchdogAction::None);
         assert!(matches!(w.on_tick(t0 + s(7), seg, true), WatchdogAction::Restart(_)));
+    }
+
+    #[test]
+    fn native_grabber_failure_falls_back_only_until_the_backoff_ends() {
+        let t0 = Instant::now();
+        let mut n = NativeFallback::default();
+        assert!(n.use_native(t0));
+        assert_eq!(n.on_failure(t0), NATIVE_RETRY);
+        assert!(!n.use_native(t0 + s(59)), "ddagrab during the backoff");
+        assert!(n.use_native(t0 + NATIVE_RETRY), "native again after it");
+        // Failing again doubles the wait, bounded.
+        let t1 = t0 + NATIVE_RETRY;
+        assert_eq!(n.on_failure(t1), NATIVE_RETRY * 2);
+        assert!(!n.use_native(t1 + NATIVE_RETRY));
+        for _ in 0..20 {
+            n.on_failure(t1);
+        }
+        assert_eq!(n.on_failure(t1), NATIVE_RETRY_MAX);
+        // A successful start resets the backoff.
+        n.on_started();
+        assert!(n.use_native(t1));
+        assert_eq!(n.on_failure(t1), NATIVE_RETRY);
+    }
+
+    #[test]
+    fn planned_restart_gets_grace_and_is_not_counted() {
+        let t0 = Instant::now();
+        let mut w = WatchdogState::new(t0);
+        let seg = Some(t0 + s(100));
+        for i in 0..10 {
+            let now = t0 + s(101 + i);
+            w.on_planned_restart(now);
+            assert_eq!(w.on_tick(now + s(4), seg, true), WatchdogAction::None, "start grace");
+        }
+        // Planned restarts did not fill the restart window: a stall restarts, not fails.
+        assert!(matches!(w.on_tick(t0 + s(120), seg, true), WatchdogAction::Restart(_)));
     }
 
     #[test]
@@ -1060,6 +1187,19 @@ mod tests {
             wallclock_origin_us: 0,
             game_window: None,
         }
+    }
+
+    /// The buffer folder deleted while capturing: the next run creates it
+    /// again instead of failing "path not found" until the app restarts.
+    #[tokio::test]
+    async fn spawn_recreates_a_deleted_buffer_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ClipVault-buffer");
+        let mut spec = test_spec(&dir);
+        spec.segment_prefix = "s1_r1_".into();
+        let err = spawn_ffmpeg(&root.path().join("no-ffmpeg.exe"), &spec).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "fails on the missing FFmpeg, not the folder");
+        assert!(dir.join("s1_r1_ffmpeg.log").is_file());
     }
 
     async fn next(rx: &mut broadcast::Receiver<SupervisorEvent>) -> Health {

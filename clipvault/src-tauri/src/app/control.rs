@@ -134,6 +134,12 @@ pub(super) async fn control_loop(
                 core.refresh_mic_probe(); // Settings may still be open
             }
         } else {
+            // Same game, new process: follow its window (monitor, HDR white).
+            if let Some(t) = watcher.target() {
+                if ctl.follow_game_pid(t) {
+                    *locks::write(&core.target) = t.clone();
+                }
+            }
             ctl.recheck_game_monitor(&core.settings()).await;
         }
     }
