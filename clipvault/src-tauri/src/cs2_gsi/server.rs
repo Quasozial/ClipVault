@@ -78,16 +78,54 @@ pub async fn bind(port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await
 }
 
-/// Binds [`CS2_GSI_PORT`]-style `port` and serves until `cancel`.
-pub async fn run_server(port: u16, token: SharedToken, bus: Arc<EventBus>, cancel: CancellationToken, last_post: Arc<AtomicU64>) {
-    match bind(port).await {
-        Ok(l) => {
-            tracing::info!("cs2_gsi: listening on 127.0.0.1:{port}");
-            serve(l, token, bus, cancel, last_post).await;
-            tracing::info!("cs2_gsi: stopped");
+/// What the listener shares with the rest of the app (all live).
+#[derive(Debug, Clone, Default)]
+pub struct Cs2Link {
+    pub token: SharedToken,
+    /// Unix ms of the last accepted post (0: none).
+    pub last_post: Arc<AtomicU64>,
+    /// Why the port cannot be opened right now (retried until it can).
+    pub bind_error: Arc<RwLock<Option<String>>>,
+}
+
+/// Pause between attempts to open a busy port.
+const BIND_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Binds `port` (retrying while it is taken, e.g. by the previous listener
+/// still closing) and serves until `cancel`.
+pub async fn run_server(port: u16, link: Cs2Link, bus: Arc<EventBus>, cancel: CancellationToken) {
+    run_server_with(port, link, bus, cancel, BIND_RETRY).await
+}
+
+pub async fn run_server_with(port: u16, link: Cs2Link, bus: Arc<EventBus>, cancel: CancellationToken, retry: std::time::Duration) {
+    let listener = loop {
+        match bind(port).await {
+            Ok(l) => break l,
+            Err(e) => {
+                let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
+                    format!("Port {port} is in use by another program")
+                } else {
+                    format!("Cannot listen on port {port}: {e}")
+                };
+                let first = locks::read(&link.bind_error).is_none();
+                if first {
+                    tracing::warn!("cs2_gsi: {msg}; retrying every {} s", retry.as_secs_f32());
+                }
+                *locks::write(&link.bind_error) = Some(msg);
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        *locks::write(&link.bind_error) = None;
+                        return;
+                    }
+                    _ = tokio::time::sleep(retry) => {}
+                }
+            }
         }
-        Err(e) => tracing::warn!("cs2_gsi: cannot listen on 127.0.0.1:{port}: {e}"),
-    }
+    };
+    *locks::write(&link.bind_error) = None;
+    tracing::info!("cs2_gsi: listening on 127.0.0.1:{port}");
+    serve(listener, link.token, bus, cancel, link.last_post).await;
+    tracing::info!("cs2_gsi: stopped");
 }
 
 pub async fn serve(listener: TcpListener, token: SharedToken, bus: Arc<EventBus>, cancel: CancellationToken, last_post: Arc<AtomicU64>) {
@@ -391,6 +429,39 @@ mod token_tests {
         }
         assert!(last.load(Ordering::SeqCst) > 0);
         assert_eq!(bus.between(SystemTime::UNIX_EPOCH, SystemTime::now() + Duration::from_secs(1)).len(), 1);
+        cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+    use std::time::Duration;
+
+    async fn wait_until(mut f: impl FnMut() -> bool) -> bool {
+        for _ in 0..60 {
+            if f() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn port_in_use_is_reported_and_retried() {
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = blocker.local_addr().unwrap().port();
+        let link = Cs2Link::default();
+        let bus = Arc::new(EventBus::new(Duration::from_secs(60)));
+        let cancel = CancellationToken::new();
+        tokio::spawn(run_server_with(port, link.clone(), bus, cancel.clone(), Duration::from_millis(100)));
+        assert!(wait_until(|| locks::read(&link.bind_error).is_some()).await, "bind failure not reported");
+        let msg = locks::read(&link.bind_error).clone().unwrap();
+        assert!(msg.contains(&port.to_string()), "{msg}");
+        drop(blocker);
+        assert!(wait_until(|| locks::read(&link.bind_error).is_none()).await, "never retried");
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok());
         cancel.cancel();
     }
 }

@@ -18,6 +18,7 @@ export function cs2StatusText(info: Cs2GsiInfo | null): string {
 
 export function cs2ListenerText(info: Cs2GsiInfo | null): string {
   if (!info) return "–";
+  if (info.listener_error) return `${info.listener_error}. Close that program; ClipVault keeps trying.`;
   return info.receiving ? "Receiving data from CS2" : "Waiting for CS2";
 }
 

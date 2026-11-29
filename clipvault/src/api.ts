@@ -214,6 +214,8 @@ export interface Cs2GsiInfo {
   cfg_path: string | null;
   /** CS2 posted game state within the last 30 s. */
   receiving: boolean;
+  /** The listener cannot open its port. */
+  listener_error: string | null;
   note: string | null;
 }
 

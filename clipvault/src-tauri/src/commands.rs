@@ -474,6 +474,7 @@ fn cs2_info(core: &AppCore, note: Option<String>) -> anyhow::Result<Cs2GsiInfo> 
         status: cs2_install::status(install.as_deref(), CS2_GSI_PORT, &token),
         cfg_path: install.as_deref().map(|i| cs2_install::cfg_path(i).to_string_lossy().into_owned()),
         receiving: core.cs2_receiving(),
+        listener_error: core.cs2_listener_error(),
         note,
     })
 }

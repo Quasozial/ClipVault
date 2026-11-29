@@ -15,7 +15,7 @@ use crate::db::games::Game;
 use crate::events::EventBus;
 use crate::game_watcher::{game_exes, CaptureTarget};
 use crate::notify::{Ui, APP_TITLE};
-use crate::cs2_gsi::{self, server::{SharedToken, CS2_GSI_PORT}};
+use crate::cs2_gsi::{self, server::{Cs2Link, CS2_GSI_PORT}};
 use crate::rl_stats;
 use crate::save::{CaptureInfo, SaveService};
 use crate::settings::{Encoder, GameCapture, Settings};
@@ -77,10 +77,9 @@ pub struct CaptureController {
     rl_connected: Arc<AtomicBool>,
     audio: Option<AudioLayout>,
     rl: Option<CancellationToken>,
-    /// Unix ms of the last accepted CS2 game-state post (0: none).
-    cs2_last_post: Arc<AtomicU64>,
+    /// Token, last-post time and port error shared with the UI.
+    cs2_link: Cs2Link,
     cs2: Option<CancellationToken>,
-    cs2_token: SharedToken,
     target: CaptureTarget,
     /// Exe names of the target game (None for Desktop/None); recorded as a
     /// window when `Settings::game_capture` says so.
@@ -110,8 +109,7 @@ impl CaptureController {
         video_source: VideoSource,
         ffmpeg_found: bool,
         rl_connected: Arc<AtomicBool>,
-        cs2_last_post: Arc<AtomicU64>,
-        cs2_token: SharedToken,
+        cs2_link: Cs2Link,
         encoders: Vec<Encoder>,
         hevc_playable: bool,
     ) -> Self {
@@ -126,9 +124,8 @@ impl CaptureController {
             rl_connected,
             audio: None,
             rl: None,
-            cs2_last_post,
+            cs2_link,
             cs2: None,
-            cs2_token,
             target: CaptureTarget::None,
             game_exes: None,
             output_idx: None,
@@ -413,10 +410,9 @@ impl CaptureController {
         tracing::info!("CS2 active: game state listener on 127.0.0.1:{CS2_GSI_PORT}");
         tokio::spawn(cs2_gsi::server::run_server(
             CS2_GSI_PORT,
-            self.cs2_token.clone(),
+            self.cs2_link.clone(),
             self.bus.clone(),
             token.clone(),
-            self.cs2_last_post.clone(),
         ));
         self.cs2 = Some(token);
     }

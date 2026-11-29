@@ -205,6 +205,7 @@ export function createMockBackend(): Backend {
     cfg_path:
       "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\csgo\\cfg\\gamestate_integration_clipvault.cfg",
     receiving: false,
+    listener_error: null,
     note: null,
   };
   let health: Health = { state: "idle", reason: null, target: null };

@@ -14,15 +14,16 @@ pub enum Cs2Event {
     RoundEnd,
 }
 
-/// State carried between posts. The first post only primes it, so connecting
-/// mid-round does not report the kills already made.
+/// State carried between posts. Kills are only counted against a baseline
+/// seen in-game, and round results only for a round seen live, so joining
+/// mid-round (or starting while spectating) reports nothing already past.
 #[derive(Debug, Default)]
 pub struct Tracker {
-    primed: bool,
     /// The user's team, from their last own-player state.
     team: Option<String>,
-    /// The user's `round_kills` as last seen.
-    kills: u8,
+    /// The user's `round_kills` as last seen in-game; `None`: no baseline.
+    kills: Option<u8>,
+    /// Last `round.phase` seen in-game; `None`: not watching a round.
     round_phase: Option<String>,
 }
 
@@ -45,31 +46,38 @@ impl Tracker {
             .map(|k| k.min(u8::MAX as u64) as u8);
         let phase = str_at(v, &["round", "phase"]).map(str::to_owned);
 
+        // Menu / loading screen: no map. Forget everything round-related.
+        if v.get("map").is_none() {
+            self.kills = None;
+            self.round_phase = None;
+            return Vec::new();
+        }
+
         let mut out = Vec::new();
         if own {
             if let Some(team) = player.get("team").and_then(Value::as_str) {
                 self.team = Some(team.to_owned());
             }
-            if let Some(k) = round_kills {
-                // A new round resets round_kills to 0: a drop is a new baseline.
-                if self.primed && !warmup && k > self.kills {
-                    out.extend((self.kills + 1..=k).map(|n| Cs2Event::Kill { round_kills: n }));
+            match round_kills {
+                Some(k) => {
+                    // A new round resets round_kills to 0: a drop is a new baseline.
+                    if let Some(prev) = self.kills.filter(|&p| !warmup && k > p) {
+                        out.extend((prev + 1..=k).map(|n| Cs2Event::Kill { round_kills: n }));
+                    }
+                    self.kills = Some(k);
                 }
-                self.kills = k;
+                None => self.kills = None,
             }
         }
-        let was_over = self.round_phase.as_deref() == Some("over");
-        if self.primed && !warmup && !was_over && phase.as_deref() == Some("over") {
+        let was_live = self.round_phase.as_deref().is_some_and(|p| p != "over");
+        if was_live && !warmup && phase.as_deref() == Some("over") {
             let win_team = str_at(v, &["round", "win_team"]);
             if win_team.is_some() && win_team == self.team.as_deref() {
                 out.push(Cs2Event::RoundWin);
             }
             out.push(Cs2Event::RoundEnd);
         }
-        if phase.is_some() {
-            self.round_phase = phase;
-        }
-        self.primed = true;
+        self.round_phase = phase;
         out
     }
 }
@@ -200,6 +208,42 @@ mod tests {
         t.update(&post(Post { map_phase: "warmup", ..Default::default() }));
         assert_eq!(t.update(&post(Post { map_phase: "warmup", round_kills: 1, ..Default::default() })), vec![]);
         assert_eq!(t.update(&post(Post { map_phase: "warmup", round_kills: 2, ..Default::default() })), vec![]);
+    }
+
+    /// Main-menu posts: provider and a player without state, no map/round.
+    fn menu_post() -> Value {
+        json!({ "provider": { "steamid": ME }, "player": { "steamid": ME, "activity": "menu" }, "auth": { "token": "t" } })
+    }
+
+    #[test]
+    fn menu_then_mid_round_join_sets_baseline() {
+        let mut t = Tracker::default();
+        assert_eq!(t.update(&menu_post()), vec![]);
+        assert_eq!(t.update(&post(Post { round_kills: 2, ..Default::default() })), vec![], "kills made before we saw them");
+        assert_eq!(t.update(&post(Post { round_kills: 3, ..Default::default() })), vec![Cs2Event::Kill { round_kills: 3 }]);
+    }
+
+    #[test]
+    fn back_to_menu_forgets_the_baseline() {
+        let mut t = primed();
+        t.update(&menu_post());
+        assert_eq!(t.update(&post(Post { round_kills: 2, ..Default::default() })), vec![]);
+    }
+
+    #[test]
+    fn menu_then_round_over_is_not_a_result() {
+        let mut t = Tracker::default();
+        t.update(&menu_post());
+        let over = post(Post { round_phase: "over", win_team: Some("CT"), ..Default::default() });
+        assert_eq!(t.update(&over), vec![], "never saw that round live");
+    }
+
+    #[test]
+    fn start_while_spectating_then_own_kills() {
+        let mut t = Tracker::default();
+        assert_eq!(t.update(&post(Post { own: false, round_kills: 3, ..Default::default() })), vec![]);
+        assert_eq!(t.update(&post(Post { round: 4, round_kills: 2, ..Default::default() })), vec![], "first own state is a baseline");
+        assert_eq!(t.update(&post(Post { round: 4, round_kills: 3, ..Default::default() })), vec![Cs2Event::Kill { round_kills: 3 }]);
     }
 
     #[test]

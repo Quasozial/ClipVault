@@ -24,6 +24,8 @@ pub struct Cs2GsiInfo {
     pub status: Cs2GsiStatus,
     pub cfg_path: Option<String>,
     pub receiving: bool,
+    /// The listener cannot open its port (e.g. another program uses it).
+    pub listener_error: Option<String>,
     pub note: Option<String>,
 }
 

@@ -66,6 +66,11 @@ impl Scheduler {
         self.pending.is_some()
     }
 
+    /// Drops a pending save (auto-save was switched off).
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+
     fn in_last_saved(&self, t: SystemTime) -> bool {
         self.last_saved.is_some_and(|(from, to)| from <= t && t <= to)
     }

@@ -6,6 +6,7 @@ const info = (over: Partial<Cs2GsiInfo>): Cs2GsiInfo => ({
   status: "installed",
   cfg_path: "C:\cs\game\csgo\cfg\gamestate_integration_clipvault.cfg",
   receiving: false,
+  listener_error: null,
   note: null,
   ...over,
 });
@@ -22,6 +23,9 @@ describe("cs2 status texts", () => {
     expect(cs2ListenerText(null)).toBe("–");
     expect(cs2ListenerText(info({ receiving: true }))).toBe("Receiving data from CS2");
     expect(cs2ListenerText(info({ receiving: false }))).toBe("Waiting for CS2");
+    expect(cs2ListenerText(info({ listener_error: "Port 49124 is in use by another program" }))).toBe(
+      "Port 49124 is in use by another program. Close that program; ClipVault keeps trying.",
+    );
   });
   it("offers install or update only when possible", () => {
     expect(cs2InstallLabel(info({ status: "not_installed" }))).toBe("Install integration");

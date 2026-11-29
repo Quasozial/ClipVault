@@ -34,7 +34,7 @@ use anyhow::Context;
 use capture_ctl::Level;
 use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::runtime::Handle;
@@ -129,10 +129,8 @@ pub struct AppCore {
     mic_probe: Mutex<Option<MicProbe>>,
     /// The Rocket League stats listener has a socket to the game.
     rl_connected: Arc<AtomicBool>,
-    /// Unix ms of the last accepted CS2 game-state post (0: none).
-    cs2_last_post: Arc<AtomicU64>,
-    /// `Settings::cs2_gsi_token`, shared live with the CS2 listener.
-    cs2_token: crate::cs2_gsi::server::SharedToken,
+    /// CS2 listener state: token (= `Settings::cs2_gsi_token`), last post, port error.
+    cs2: crate::cs2_gsi::server::Cs2Link,
     /// Decides when configured events save a clip (driven by `control::autosave_loop`).
     autosave: Mutex<crate::autosave::Scheduler>,
     cmd_tx: mpsc::UnboundedSender<Cmd>,
@@ -216,12 +214,12 @@ impl AppCore {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (level_tx, level_rx) = mpsc::channel(64);
         tracing::info!("settings {}, library {}", settings_path.display(), db_path.display());
-        let cs2_token = crate::cs2_gsi::server::shared(&settings.cs2_gsi_token);
+        let cs2 = crate::cs2_gsi::server::Cs2Link { token: crate::cs2_gsi::server::shared(&settings.cs2_gsi_token), ..Default::default() };
         Ok(Arc::new(AppCore {
             cfg,
             settings_path,
             settings: RwLock::new(settings),
-            cs2_token,
+            cs2,
             autosave: Mutex::new(crate::autosave::Scheduler::default()),
             db,
             bus,
@@ -235,7 +233,6 @@ impl AppCore {
             settings_open: AtomicBool::new(false),
             mic_probe: Mutex::new(None),
             rl_connected: Arc::new(AtomicBool::new(false)),
-            cs2_last_post: Arc::new(AtomicU64::new(0)),
             cmd_tx,
             cmd_rx: Mutex::new(Some(cmd_rx)),
             level_tx,
@@ -485,6 +482,10 @@ impl AppCore {
         let save_length = Duration::from_secs(s.effective_save_length_s() as u64);
         let max = Duration::from_secs(s.max_save_length_s as u64);
         let mut sched = locks::lock(&self.autosave);
+        if !s.auto_save.enabled {
+            sched.cancel(); // switched off while a save was pending
+            return None;
+        }
         if matches!(self.target(), CaptureTarget::Game { .. }) {
             sched.poll(now, save_length, max)
         } else {
@@ -544,7 +545,7 @@ impl AppCore {
         };
         self.save.set_config(save_config(&self.cfg, &new));
         if old.cs2_gsi_token != new.cs2_gsi_token {
-            *locks::write(&self.cs2_token) = new.cs2_gsi_token.clone();
+            *locks::write(&self.cs2.token) = new.cs2_gsi_token.clone();
         }
         if old.max_save_length_s != new.max_save_length_s {
             // Live: a longer maximum keeps more buffer from now on (no restart,
@@ -606,8 +607,13 @@ impl AppCore {
 
     /// Whether the Rocket League stats listener is connected to the game.
     /// CS2 has posted game state recently.
+    /// Why the CS2 listener cannot open its port right now, if it cannot.
+    pub fn cs2_listener_error(&self) -> Option<String> {
+        locks::read(&self.cs2.bind_error).clone()
+    }
+
     pub fn cs2_receiving(&self) -> bool {
-        crate::cs2_gsi::server::is_receiving(self.cs2_last_post.load(Ordering::SeqCst), SystemTime::now())
+        crate::cs2_gsi::server::is_receiving(self.cs2.last_post.load(Ordering::SeqCst), SystemTime::now())
     }
 
     pub fn rl_listener_connected(&self) -> bool {
@@ -911,6 +917,23 @@ mod tests {
     }
 
     #[test]
+    fn turning_autosave_off_cancels_a_pending_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _) = test_core(dir.path());
+        enable_goal_autosave(&core);
+        *locks::write(&core.target) = CaptureTarget::Game { name: "Rocket League".into(), pid: 1 };
+        let now = SystemTime::now();
+        core.autosave_signal(&goal_at(now - Duration::from_secs(1)));
+        let mut s = core.settings();
+        s.auto_save.enabled = false;
+        core.apply_settings(s).unwrap();
+        assert_eq!(core.autosave_due(now + Duration::from_secs(30)), None);
+        assert!(!locks::lock(&core.autosave).is_pending());
+        *locks::write(&core.target) = CaptureTarget::None;
+        assert_eq!(core.autosave_due(now + Duration::from_secs(31)), None, "nor at game end");
+    }
+
+    #[test]
     fn autosave_fires_when_the_game_ends() {
         let dir = tempfile::tempdir().unwrap();
         let (core, _) = test_core(dir.path());
@@ -928,11 +951,11 @@ mod tests {
     fn cs2_token_follows_settings() {
         let dir = tempfile::tempdir().unwrap();
         let (core, _) = test_core(dir.path());
-        assert_eq!(*locks::read(&core.cs2_token), "");
+        assert_eq!(*locks::read(&core.cs2.token), "");
         let mut s = core.settings();
         s.cs2_gsi_token = "abc".into();
         core.apply_settings(s).unwrap();
-        assert_eq!(*locks::read(&core.cs2_token), "abc");
+        assert_eq!(*locks::read(&core.cs2.token), "abc");
     }
 
     /// C1: a panic in the save path still ends in a loud error, and the next
