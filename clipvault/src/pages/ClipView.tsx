@@ -213,6 +213,10 @@ export function ClipView({ id }: { id: string }) {
     const reload = () => {
       const v = videoRef.current;
       if (v && !resume.current) resume.current = { t: v.currentTime, play: !v.paused };
+      // The old element goes away without a pause event: stop it and the
+      // separate tracks here, the new one resumes them.
+      v?.pause();
+      syncAudio(false);
       setVideoError(false);
       setNoPicture(false);
       setVideoVersion((n) => n + 1);
@@ -297,6 +301,13 @@ export function ClipView({ id }: { id: string }) {
   useEffect(() => {
     if (audioFailed) for (const a of audioEls.current.values()) a.pause();
   }, [audioFailed]);
+
+  // Tracks that arrive (or come back) while the video already plays: the
+  // video is muted now, so the separate tracks must start right away.
+  useEffect(() => {
+    const v = videoRef.current;
+    if (v && separateAudio) syncAudio(!v.paused);
+  }, [separateAudio, tracks, syncAudio]);
 
   const timelineTracks: TimelineTrack[] | undefined = tracks?.map((t) => ({
     key: trackKey(t),
@@ -744,7 +755,7 @@ export function ClipView({ id }: { id: string }) {
               else if (clip.trim_in) v.currentTime = clip.trim_in;
               v.playbackRate = rate;
               setCurrent(v.currentTime);
-              if (back?.play) v.play().catch(() => {});
+              if (back?.play) v.play().catch(() => setPlaying(false));
             }}
             onPlay={() => {
               setPlaying(true);
