@@ -225,12 +225,18 @@ fn move_one(db: &Mutex<Connection>, clip: &Clip, to: &Path, copy: bool) -> Resul
             bail!("changed while moving");
         }
         let dst = crate::save::unique_clip_path(to, &name);
-        std::fs::rename(src, &dst).with_context(|| format!("renaming to {}", dst.display()))?;
-        if let Err(e) = clips::set_path(&conn, &clip.id, &dst) {
-            let _ = std::fs::rename(&dst, src);
-            return Err(e);
+        match std::fs::rename(src, &dst) {
+            Ok(()) => {
+                if let Err(e) = clips::set_path(&conn, &clip.id, &dst) {
+                    let _ = std::fs::rename(&dst, src);
+                    return Err(e);
+                }
+                return Ok(None);
+            }
+            // Same drive letter, other volume (mount point, junction): copy below.
+            Err(e) if crate::disk::crosses_devices(&e) => {}
+            Err(e) => return Err(e).with_context(|| format!("renaming to {}", dst.display())),
         }
-        return Ok(None);
     }
     let len = file_len(src);
     let dst = crate::save::unique_clip_path(to, &name);
