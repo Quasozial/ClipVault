@@ -423,6 +423,24 @@ fn rotate_run_logs(logs: &mut VecDeque<PathBuf>, ended: PathBuf) {
     }
 }
 
+/// End-of-run cleanup as a drop guard, so it also runs when the supervision
+/// task panics: deletes the run's list and unindexed segments
+/// ([`clean_ended_run`]) and adds its log to the ring ([`rotate_run_logs`]).
+struct RunCleanup<'a> {
+    inner: &'a Inner,
+    dir: PathBuf,
+    prefix: String,
+    log: PathBuf,
+}
+
+impl Drop for RunCleanup<'_> {
+    fn drop(&mut self) {
+        let segments = &self.inner.segments;
+        clean_ended_run(&self.dir, &self.prefix, &|p| locks::lock(segments).contains(p));
+        rotate_run_logs(&mut locks::lock(&self.inner.ended_logs), std::mem::take(&mut self.log));
+    }
+}
+
 /// Opens the freshly created log `path` again append-only for FFmpeg's
 /// stderr: every write then lands at the end of the file, so [`cap_log`] can
 /// shorten it while FFmpeg keeps writing (no zero-filled gap).
@@ -658,7 +676,6 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut watchdog = WatchdogState::new(Instant::now());
     let layout = layout_key(&spec);
-    let indexed = |p: &Path| locks::lock(&inner.segments).contains(p);
 
     loop {
         run += 1;
@@ -668,6 +685,8 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
         // Every input of this run is timed against run_start (see args.rs).
         spec.wallclock_origin_us = unix_micros(run_start);
         let log_path = spec.segment_dir.join(format!("{}ffmpeg.log", spec.segment_prefix));
+        // Cleans up after the run however it ends: stop, restart or a panic.
+        let cleanup = RunCleanup { inner: &inner, dir: spec.segment_dir.clone(), prefix: spec.segment_prefix.clone(), log: log_path.clone() };
         let process_started = Instant::now();
         let mut spawn_error: Option<String> = None;
         let mut exit: Option<String> = None;
@@ -723,8 +742,7 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
                     kill(&mut child).await;
                     drop_grabber(grabber.take()).await;
                     inner.ingest(&mut tailer, run_start, &spec.segment_dir, layout);
-                    clean_ended_run(&spec.segment_dir, &spec.segment_prefix, &indexed);
-                    return;
+                    return; // `cleanup` runs on drop
                 }
                 _ = inner.kill_for_test.notified() => {
                     if let Some(c) = child.as_mut() {
@@ -794,8 +812,7 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
         tracing::warn!("run {run} ended ({} kicks): {next_health:?}", kicks.kicks());
         // Segments closed just before the process died are still indexed.
         inner.ingest(&mut tailer, run_start, &spec.segment_dir, layout);
-        clean_ended_run(&spec.segment_dir, &spec.segment_prefix, &indexed);
-        rotate_run_logs(&mut locks::lock(&inner.ended_logs), log_path);
+        drop(cleanup);
         inner.set_health(next_health);
     }
 }
@@ -1180,6 +1197,9 @@ mod tests {
         .await;
         assert!(failing.is_ok(), "no Failing({SUPERVISION_PANIC_REASON}) after the panic");
         assert_eq!(sup.health(), Health::Failing { reason: SUPERVISION_PANIC_REASON.into() });
+        // The panicked run was cleaned up anyway (its log joined the ring);
+        // the restart is still 1 s away, so nothing else can have added it.
+        assert_eq!(locks::lock(&sup.inner.ended_logs).len(), 1, "panicked run's cleanup skipped");
         // Restarted supervision: its watchdog reports the missing FFmpeg again.
         let after = tokio::time::timeout(s(5), next(&mut rx)).await.expect("supervision did not restart");
         assert!(matches!(&after, Health::Restarting { reason } if reason.contains("could not start FFmpeg")), "{after:?}");
