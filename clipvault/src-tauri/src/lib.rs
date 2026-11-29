@@ -1,5 +1,6 @@
 pub mod app;
 pub mod audio;
+pub mod autosave;
 pub mod capture;
 pub mod commands;
 pub mod compress;
