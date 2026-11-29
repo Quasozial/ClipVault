@@ -131,6 +131,50 @@ pub struct Settings {
     pub start_with_windows: bool,
     /// Re-encode saved clips to AV1 in the background (see `compress.rs`).
     pub compress_clips: bool,
+    /// Which events save a clip on their own (see `autosave.rs`).
+    pub auto_save: AutoSave,
+    /// Shared secret in CS2's Game State Integration cfg; empty until installed.
+    pub cs2_gsi_token: String,
+}
+
+/// Auto-save triggers. Off by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoSave {
+    pub enabled: bool,
+    /// Seconds to wait after the last event before saving.
+    pub wait_s: u32,
+    pub cs2_kill: bool,
+    pub cs2_multikill: bool,
+    /// Kills in one round that count as a multi-kill.
+    pub cs2_multikill_min: u8,
+    pub cs2_round_win: bool,
+    pub rl_goal: bool,
+    pub laugh: bool,
+    pub manual: bool,
+}
+
+impl Default for AutoSave {
+    fn default() -> Self {
+        AutoSave {
+            enabled: false,
+            wait_s: 8,
+            cs2_kill: false,
+            cs2_multikill: false,
+            cs2_multikill_min: 3,
+            cs2_round_win: false,
+            rl_goal: false,
+            laugh: false,
+            manual: false,
+        }
+    }
+}
+
+impl AutoSave {
+    /// `wait_s` in 2..=30, `cs2_multikill_min` in 2..=5.
+    pub fn clamped(&self) -> AutoSave {
+        AutoSave { wait_s: self.wait_s.clamp(2, 30), cs2_multikill_min: self.cs2_multikill_min.clamp(2, 5), ..self.clone() }
+    }
 }
 
 fn default_buffer_dir() -> PathBuf {
@@ -165,6 +209,8 @@ impl Default for Settings {
             hotkey_toggle_desktop: "Ctrl+Shift+F8".into(),
             start_with_windows: false,
             compress_clips: false,
+            auto_save: AutoSave::default(),
+            cs2_gsi_token: String::new(),
         }
     }
 }
@@ -304,6 +350,32 @@ mod tests {
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p).unwrap(), s);
+    }
+
+    #[test]
+    fn old_settings_without_auto_save_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("settings.json");
+        let mut v = serde_json::to_value(Settings { fps: 30, ..Default::default() }).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        assert!(obj.remove("auto_save").is_some() && obj.remove("cs2_gsi_token").is_some());
+        std::fs::write(&p, serde_json::to_string(&v).unwrap()).unwrap();
+        let s = Settings::load(&p).unwrap();
+        assert_eq!(s.fps, 30);
+        assert_eq!(s.auto_save, AutoSave::default());
+        assert!(!s.auto_save.enabled);
+        assert_eq!((s.auto_save.wait_s, s.auto_save.cs2_multikill_min), (8, 3));
+        assert_eq!(s.cs2_gsi_token, "");
+    }
+
+    #[test]
+    fn auto_save_clamped() {
+        let hi = AutoSave { wait_s: 99, cs2_multikill_min: 9, ..Default::default() }.clamped();
+        assert_eq!((hi.wait_s, hi.cs2_multikill_min), (30, 5));
+        let lo = AutoSave { wait_s: 0, cs2_multikill_min: 0, ..Default::default() }.clamped();
+        assert_eq!((lo.wait_s, lo.cs2_multikill_min), (2, 2));
+        let ok = AutoSave { enabled: true, rl_goal: true, ..Default::default() };
+        assert_eq!(ok.clamped(), ok);
     }
 
     #[test]

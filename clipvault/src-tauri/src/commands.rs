@@ -266,7 +266,8 @@ pub fn get_settings(core: Core<'_>) -> Settings {
 /// blocking thread so the main thread (which receives the save hotkey) never
 /// waits on it; only the hotkey registration is sent to the main thread.
 #[tauri::command]
-pub async fn save_settings(app: AppHandle, core: Core<'_>, settings: Settings) -> Result<Vec<HotkeyError>, String> {
+pub async fn save_settings(app: AppHandle, core: Core<'_>, mut settings: Settings) -> Result<Vec<HotkeyError>, String> {
+    settings.auto_save = settings.auto_save.clamped();
     library::validate_settings(&settings)?;
     let core: Arc<AppCore> = core.inner().clone();
     let (a, c) = (app.clone(), core.clone());

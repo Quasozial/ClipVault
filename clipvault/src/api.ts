@@ -155,6 +155,24 @@ export interface Settings {
   start_with_windows: boolean;
   /** Re-encode saved clips to AV1 in the background. */
   compress_clips: boolean;
+  auto_save: AutoSave;
+  /** Shared secret in CS2's Game State Integration cfg; empty until installed. */
+  cs2_gsi_token: string;
+}
+
+/** Which events save a clip on their own. */
+export interface AutoSave {
+  enabled: boolean;
+  /** Seconds to wait after the last event (2–30). */
+  wait_s: number;
+  cs2_kill: boolean;
+  cs2_multikill: boolean;
+  /** Kills in one round that count as a multi-kill (2–5). */
+  cs2_multikill_min: number;
+  cs2_round_win: boolean;
+  rl_goal: boolean;
+  laugh: boolean;
+  manual: boolean;
 }
 
 export type HotkeyAction = "SaveClip" | "Mark" | "ToggleDesktop";

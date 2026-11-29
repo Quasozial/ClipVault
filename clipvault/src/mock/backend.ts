@@ -178,6 +178,18 @@ export function createMockBackend(): Backend {
     hotkey_toggle_desktop: "Ctrl+Shift+F8",
     start_with_windows: false,
     compress_clips: false,
+    auto_save: {
+      enabled: false,
+      wait_s: 8,
+      cs2_kill: false,
+      cs2_multikill: false,
+      cs2_multikill_min: 3,
+      cs2_round_win: false,
+      rl_goal: false,
+      laugh: false,
+      manual: false,
+    },
+    cs2_gsi_token: "",
   };
   let rl: RlStatsInfo = {
     status: "disabled",
