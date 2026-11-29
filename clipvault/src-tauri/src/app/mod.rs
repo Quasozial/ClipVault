@@ -34,7 +34,7 @@ use anyhow::Context;
 use capture_ctl::Level;
 use rusqlite::Connection;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::runtime::Handle;
@@ -129,6 +129,8 @@ pub struct AppCore {
     mic_probe: Mutex<Option<MicProbe>>,
     /// The Rocket League stats listener has a socket to the game.
     rl_connected: Arc<AtomicBool>,
+    /// Unix ms of the last accepted CS2 game-state post (0: none).
+    cs2_last_post: Arc<AtomicU64>,
     cmd_tx: mpsc::UnboundedSender<Cmd>,
     cmd_rx: Mutex<Option<mpsc::UnboundedReceiver<Cmd>>>,
     level_tx: mpsc::Sender<Level>,
@@ -226,6 +228,7 @@ impl AppCore {
             settings_open: AtomicBool::new(false),
             mic_probe: Mutex::new(None),
             rl_connected: Arc::new(AtomicBool::new(false)),
+            cs2_last_post: Arc::new(AtomicU64::new(0)),
             cmd_tx,
             cmd_rx: Mutex::new(Some(cmd_rx)),
             level_tx,
@@ -525,6 +528,11 @@ impl AppCore {
     }
 
     /// Whether the Rocket League stats listener is connected to the game.
+    /// CS2 has posted game state recently.
+    pub fn cs2_receiving(&self) -> bool {
+        crate::cs2_gsi::server::is_receiving(self.cs2_last_post.load(Ordering::SeqCst), SystemTime::now())
+    }
+
     pub fn rl_listener_connected(&self) -> bool {
         self.rl_connected.load(Ordering::Relaxed)
     }

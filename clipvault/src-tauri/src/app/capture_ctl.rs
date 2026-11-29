@@ -5,7 +5,7 @@
 //! (re)start: resolve display ⇒ plan audio (pipes + sources only recreated when
 //! the layout changes; pipe servers exist before FFmpeg spawns) ⇒
 //! `SaveService::set_capture_info` ⇒ `Supervisor::start`.
-use super::plan::{is_rocket_league, output_size, target_name};
+use super::plan::{is_cs2, is_rocket_league, output_size, target_name};
 use crate::audio::pipes::PipeWriter;
 use crate::audio::sources::{plan_sources, process_loopback_supported, AudioSource, LevelCallback, SourceKind};
 use crate::capture::args::{layout_key, AudioInput, AudioPipe, CaptureSpec, VideoSource};
@@ -15,6 +15,7 @@ use crate::db::games::Game;
 use crate::events::EventBus;
 use crate::game_watcher::{game_exes, CaptureTarget};
 use crate::notify::{Ui, APP_TITLE};
+use crate::cs2_gsi::{self, server::CS2_GSI_PORT};
 use crate::rl_stats;
 use crate::save::{CaptureInfo, SaveService};
 use crate::settings::{Encoder, GameCapture, Settings};
@@ -76,6 +77,9 @@ pub struct CaptureController {
     rl_connected: Arc<AtomicBool>,
     audio: Option<AudioLayout>,
     rl: Option<CancellationToken>,
+    /// Unix ms of the last accepted CS2 game-state post (0: none).
+    cs2_last_post: Arc<AtomicU64>,
+    cs2: Option<CancellationToken>,
     target: CaptureTarget,
     /// Exe names of the target game (None for Desktop/None); recorded as a
     /// window when `Settings::game_capture` says so.
@@ -105,6 +109,7 @@ impl CaptureController {
         video_source: VideoSource,
         ffmpeg_found: bool,
         rl_connected: Arc<AtomicBool>,
+        cs2_last_post: Arc<AtomicU64>,
         encoders: Vec<Encoder>,
         hevc_playable: bool,
     ) -> Self {
@@ -119,6 +124,8 @@ impl CaptureController {
             rl_connected,
             audio: None,
             rl: None,
+            cs2_last_post,
+            cs2: None,
             target: CaptureTarget::None,
             game_exes: None,
             output_idx: None,
@@ -174,12 +181,16 @@ impl CaptureController {
         // A new target picks its own monitor; an old output blip must not pin it.
         self.force_primary.clear();
         self.stop_rl();
+        self.stop_cs2();
         if t == CaptureTarget::None {
             self.stop().await;
             return;
         }
         if is_rocket_league(&t, games) {
             self.start_rl(games);
+        }
+        if is_cs2(&t, games) {
+            self.start_cs2(s);
         }
         self.start(s).await;
     }
@@ -363,6 +374,7 @@ impl CaptureController {
 
     pub async fn stop(&mut self) {
         self.stop_rl();
+        self.stop_cs2();
         self.supervisor.stop().await;
         self.output_idx = None;
         self.drop_audio().await;
@@ -389,6 +401,30 @@ impl CaptureController {
         tracing::info!("Rocket League active: stats listener on {addr}");
         tokio::spawn(rl_stats::run_listener_flagged(addr, self.bus.clone(), token.clone(), self.rl_connected.clone()));
         self.rl = Some(token);
+    }
+
+    /// No token yet: the integration was never installed, CS2 posts nothing.
+    fn start_cs2(&mut self, s: &Settings) {
+        if s.cs2_gsi_token.is_empty() {
+            tracing::info!("CS2 active: game state integration not installed, no listener");
+            return;
+        }
+        let token = CancellationToken::new();
+        tracing::info!("CS2 active: game state listener on 127.0.0.1:{CS2_GSI_PORT}");
+        tokio::spawn(cs2_gsi::server::run_server(
+            CS2_GSI_PORT,
+            s.cs2_gsi_token.clone(),
+            self.bus.clone(),
+            token.clone(),
+            self.cs2_last_post.clone(),
+        ));
+        self.cs2 = Some(token);
+    }
+
+    fn stop_cs2(&mut self) {
+        if let Some(t) = self.cs2.take() {
+            t.cancel();
+        }
     }
 
     fn stop_rl(&mut self) {

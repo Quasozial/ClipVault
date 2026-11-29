@@ -78,6 +78,7 @@ pub(super) async fn control_loop(
         core.cfg.video_source,
         core.cfg.ffmpeg.is_some(),
         core.rl_connected.clone(),
+        core.cs2_last_post.clone(),
         encoders,
         core.hevc_playable(),
     );

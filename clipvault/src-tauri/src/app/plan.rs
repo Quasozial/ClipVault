@@ -48,6 +48,20 @@ pub fn is_rocket_league(t: &CaptureTarget, games: &[Game]) -> bool {
             .any(|g| g.exe_names.iter().any(|e| e.trim().eq_ignore_ascii_case("rocketleague.exe")))
 }
 
+/// The CS2 game-state listener runs only while the target is Counter-Strike 2:
+/// called "Counter-Strike 2" / "CS2" (any case), or a library game of that
+/// name runs `cs2.exe`.
+pub fn is_cs2(t: &CaptureTarget, games: &[Game]) -> bool {
+    let CaptureTarget::Game { name, .. } = t else { return false };
+    let lower = name.trim().to_lowercase();
+    lower == "counter-strike 2"
+        || lower == "cs2"
+        || games
+            .iter()
+            .filter(|g| g.name == *name)
+            .any(|g| g.exe_names.iter().any(|e| e.trim().eq_ignore_ascii_case("cs2.exe")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +119,19 @@ mod tests {
 
     fn game(name: &str, exes: &[&str]) -> Game {
         Game { id: 1, name: name.into(), exe_names: exes.iter().map(|e| e.to_string()).collect(), path: None, enabled: true }
+    }
+
+    #[test]
+    fn detects_cs2_by_name_or_exe() {
+        let t = |name: &str| CaptureTarget::Game { name: name.into(), pid: 1 };
+        assert!(is_cs2(&t("Counter-Strike 2"), &[]));
+        assert!(is_cs2(&t("cs2"), &[]));
+        assert!(is_cs2(&t("Counter-Strike 2 "), &[]));
+        let games = [game("Shooter", &["CS2.exe"]), game("Notepad", &["notepad.exe"])];
+        assert!(is_cs2(&t("Shooter"), &games));
+        assert!(!is_cs2(&t("Notepad"), &games));
+        assert!(!is_cs2(&t("Rocket League"), &games));
+        assert!(!is_cs2(&CaptureTarget::Desktop, &games));
     }
 
     #[test]
