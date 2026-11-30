@@ -67,13 +67,46 @@ fn data_of(v: &Value) -> Option<Value> {
 #[derive(Debug, Default)]
 pub struct RlTracker {
     you: Option<PlayerRef>,
-    /// Statfeed names already logged as unhandled.
+    /// Notes already logged (unhandled statfeed names, match misses), so
+    /// each appears once per connection.
     logged: std::collections::HashSet<String>,
 }
+
+/// Cap on distinct notes kept per connection.
+const MAX_LOGGED: usize = 64;
 
 impl RlTracker {
     fn is_you(&self, p: Option<&PlayerRef>) -> bool {
         matches!((&self.you, p), (Some(a), Some(b)) if a == b)
+    }
+
+    /// Why a play that could be yours did not match "you", when the miss
+    /// looks like a data problem rather than someone else's play.
+    fn mismatch_reason(&self, p: Option<&PlayerRef>) -> Option<&'static str> {
+        let p = p?;
+        match &self.you {
+            None => Some("no player seen in UpdateState yet"),
+            Some(you) if you.name == p.name && you != p => Some("same name as you, but slot or team differ"),
+            Some(_) => None,
+        }
+    }
+
+    /// Logs `note` once per connection.
+    fn note_once(&mut self, note: String) {
+        if self.logged.len() < MAX_LOGGED && self.logged.insert(note.clone()) {
+            tracing::info!("rl_stats: {note}");
+        }
+    }
+
+    /// Whether `p` is you; logs once when a miss looks like a data problem.
+    fn check_you(&mut self, what: &str, p: Option<&PlayerRef>) -> bool {
+        if self.is_you(p) {
+            return true;
+        }
+        if let Some(reason) = self.mismatch_reason(p) {
+            self.note_once(format!("{what} not counted as yours: {reason}"));
+        }
+        false
     }
 
     pub fn handle(&mut self, v: &Value) -> Vec<RlEvent> {
@@ -96,7 +129,7 @@ impl RlTracker {
                     Some(p) => format!("Goal \u{2013} {}", p.name),
                     None => "Goal".to_string(),
                 };
-                let trigger = self.is_you(scorer.as_ref()).then_some(Trigger::RlGoal);
+                let trigger = self.check_you("goal", scorer.as_ref()).then_some(Trigger::RlGoal);
                 vec![RlEvent { kind: MarkerKind::Goal, label, trigger }]
             }
             "StatfeedEvent" => self.statfeed(data),
@@ -118,13 +151,11 @@ impl RlTracker {
                 (MarkerKind::Demo, label, Trigger::RlDemo)
             }
             _ => {
-                if self.logged.insert(name.to_string()) {
-                    tracing::info!("rl_stats: statfeed event {name:?} not handled");
-                }
+                self.note_once(format!("statfeed event {name:?} not handled"));
                 return Vec::new();
             }
         };
-        if !self.is_you(main.as_ref()) {
+        if !self.check_you(&label, main.as_ref()) {
             return Vec::new();
         }
         vec![RlEvent { kind, label, trigger: Some(trigger) }]
@@ -608,6 +639,20 @@ mod tests {
     #[test]
     fn event_name_case_insensitive() {
         assert_eq!(feed(&mut tracking_me(), &statfeed("epicsave", me(), None))[0].label, "Epic save");
+    }
+
+    #[test]
+    fn mismatch_reason_explains_silent_misses() {
+        let t = RlTracker::default();
+        assert_eq!(t.mismatch_reason(Some(&PlayerRef { name: "Me".into(), shortcut: 1, team: 0 })), Some("no player seen in UpdateState yet"));
+        let t = tracking_me();
+        let me_ref = PlayerRef { name: "Me".into(), shortcut: 1, team: 0 };
+        assert_eq!(t.mismatch_reason(Some(&me_ref)), None, "a match is no miss");
+        assert_eq!(t.mismatch_reason(Some(&PlayerRef { name: "Opp".into(), shortcut: 3, team: 1 })), None, "someone else");
+        assert_eq!(
+            t.mismatch_reason(Some(&PlayerRef { name: "Me".into(), shortcut: 0, team: -1 })),
+            Some("same name as you, but slot or team differ")
+        );
     }
 
     #[test]
