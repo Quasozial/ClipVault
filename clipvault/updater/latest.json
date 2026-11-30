@@ -1,11 +1,11 @@
 {
-    "version":  "0.3.0",
-    "notes":  "New in 0.3.0\n\n- Counter-Strike 2: kill and round-win markers on clips. Turn it on under Settings \u003e Counter-Strike 2 \u003e Install integration, then restart CS2.\n- Auto-save: clips save themselves on the events you pick (CS2 kills, multi-kills, round wins, Rocket League goals, laughs, manual markers). Kills in one CS2 round become one clip, saved after the round ends. Settings \u003e Auto-save; off by default. Auto-saved clips get the tag \"auto\".\n- Share: after Export, the file is on the clipboard. Press Ctrl+V in Discord to send it; it plays right in the chat.\n",
-    "pub_date":  "2026-11-29T19:06:43Z",
+    "version":  "0.4.0",
+    "notes":  "- Rocket League: your own assists, saves, epic saves and demos become markers and can trigger auto-save (Settings â†’ Auto-save â†’ Rocket League). The goal trigger now fires only on your own goals.\n- Redesigned settings with quick search.\n",
+    "pub_date":  "2026-11-30T18:56:25Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3E1bXlrUEZsbDJoVzIyalMwczUzM0hMM3JSRFNYU1pycjZiSGJvclN1NlRGaytzcFNUeDJCcWdBNU5Qa1RSZkhYeFFJWXJHSEZJNDlyV1JZVmZpOWc4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1OTc5MjAzCWZpbGU6Q2xpcFZhdWx0XzAuMy4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjMuMApTS1pNK29rRUhsNW44eFZCYlB2UUpSdWZIUE02VG9ZWUpWQ2x6NWhSTmkya0k3L1VITE1zTjJVSXp3MDI2NzNtbS9oQXVuRkR2QzNvbU1XOVNHZElBZz09Cg==",
-                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.3.0/ClipVault_0.3.0_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3NjNi9sdDBIWHYwbUhOMUNjNm1XL21DdFhEaHdSeURGa1o2U1Vkakt1Q1VMT0F5bVJnZkZoWGxZU0xjenNicVUrU3dQcUpHWWhFMHNYdW53Z28xcmdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDY0OTg1CWZpbGU6Q2xpcFZhdWx0XzAuNC4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjQuMApJVU9zR0I2V2RtMjUxc2hYakJLWWtpNWdCUGI5cWk3WDlvZjVOSHNZN0NvRjJKR0ptQmdpZUE1OFNISngzeWQzSTdCbzRpempWVmR0eU9QOEtlbHRDQT09Cg==",
+                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.4.0/ClipVault_0.4.0_x64-setup.exe"
                                          }
                   }
 }
