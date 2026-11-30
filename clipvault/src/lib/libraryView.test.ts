@@ -136,6 +136,18 @@ describe("facetCounts", () => {
       ["round_win", 1],
     ]);
   });
+  it("lists rl stat markers only when present", () => {
+    const withRl = [...all, clip({ markers: [mk("assist"), mk("save"), mk("demo"), mk("kill")] })];
+    expect(facetCounts(withRl, EMPTY_FILTER).markers.map(([k]) => k)).toEqual([
+      "goal",
+      "laugh",
+      "manual",
+      "kill",
+      "assist",
+      "save",
+      "demo",
+    ]);
+  });
   it("counts marker kinds within the other filters", () => {
     expect(facetCounts(all, f({ game: "Rocket League" })).markers).toEqual([
       ["goal", 1],
