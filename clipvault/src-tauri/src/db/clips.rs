@@ -15,6 +15,9 @@ pub enum MarkerKind {
     Kill,
     #[serde(rename = "round_win")]
     RoundWin,
+    Assist,
+    Save,
+    Demo,
 }
 
 impl MarkerKind {
@@ -27,6 +30,9 @@ impl MarkerKind {
             MarkerKind::Imported => "imported",
             MarkerKind::Kill => "kill",
             MarkerKind::RoundWin => "round_win",
+            MarkerKind::Assist => "assist",
+            MarkerKind::Save => "save",
+            MarkerKind::Demo => "demo",
         }
     }
 
@@ -39,6 +45,9 @@ impl MarkerKind {
             "imported" => MarkerKind::Imported,
             "kill" => MarkerKind::Kill,
             "round_win" => MarkerKind::RoundWin,
+            "assist" => MarkerKind::Assist,
+            "save" => MarkerKind::Save,
+            "demo" => MarkerKind::Demo,
             other => return Err(anyhow!("unknown marker kind {other:?}")),
         })
     }
@@ -445,6 +454,15 @@ mod tests {
     use super::*;
     use crate::db::open_memory;
     use chrono::DateTime;
+
+    #[test]
+    fn marker_kind_roundtrip_rl_kinds() {
+        for (k, s) in [(MarkerKind::Assist, "assist"), (MarkerKind::Save, "save"), (MarkerKind::Demo, "demo")] {
+            assert_eq!(k.as_str(), s);
+            assert_eq!(MarkerKind::parse(s).unwrap(), k);
+            assert_eq!(serde_json::to_string(&k).unwrap(), format!("\"{s}\""));
+        }
+    }
 
     #[test]
     fn marker_kind_roundtrip_new_kinds() {

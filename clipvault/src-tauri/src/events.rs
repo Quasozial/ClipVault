@@ -22,7 +22,12 @@ pub enum Trigger {
     Cs2RoundWin,
     /// The round is over (won or lost). Broadcast only: never a marker.
     Cs2RoundEnd,
+    /// Your own goal (Rocket League).
     RlGoal,
+    RlAssist,
+    RlSave,
+    RlEpicSave,
+    RlDemo,
     Laugh,
     Manual,
 }

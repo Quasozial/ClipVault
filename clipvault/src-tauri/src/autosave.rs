@@ -49,6 +49,8 @@ pub fn matches(t: Trigger, rules: &AutoSave) -> bool {
         Trigger::Cs2RoundWin => rules.cs2_round_win,
         Trigger::Cs2RoundEnd => false,
         Trigger::RlGoal => rules.rl_goal,
+        // Flags arrive with the settings change (plan task 2).
+        Trigger::RlAssist | Trigger::RlSave | Trigger::RlEpicSave | Trigger::RlDemo => false,
         Trigger::Laugh => rules.laugh,
         Trigger::Manual => rules.manual,
     }
