@@ -149,7 +149,12 @@ pub struct AutoSave {
     /// Kills in one round that count as a multi-kill.
     pub cs2_multikill_min: u8,
     pub cs2_round_win: bool,
+    /// Rocket League: your own goals / assists / saves / epic saves / demos.
     pub rl_goal: bool,
+    pub rl_assist: bool,
+    pub rl_save: bool,
+    pub rl_epic_save: bool,
+    pub rl_demo: bool,
     pub laugh: bool,
     pub manual: bool,
 }
@@ -164,6 +169,10 @@ impl Default for AutoSave {
             cs2_multikill_min: 3,
             cs2_round_win: false,
             rl_goal: false,
+            rl_assist: false,
+            rl_save: false,
+            rl_epic_save: false,
+            rl_demo: false,
             laugh: false,
             manual: false,
         }
@@ -350,6 +359,14 @@ mod tests {
         };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p).unwrap(), s);
+    }
+
+    #[test]
+    fn old_settings_without_rl_flags_load() {
+        let v: serde_json::Value = serde_json::json!({ "enabled": true, "rl_goal": true, "wait_s": 8 });
+        let a: AutoSave = serde_json::from_value(v).unwrap();
+        assert!(a.enabled && a.rl_goal);
+        assert!(!a.rl_assist && !a.rl_save && !a.rl_epic_save && !a.rl_demo);
     }
 
     #[test]

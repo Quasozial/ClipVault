@@ -12,11 +12,19 @@ const off: AutoSave = {
   rl_goal: false,
   laugh: false,
   manual: false,
+  rl_assist: false,
+  rl_save: false,
+  rl_epic_save: false,
+  rl_demo: false,
 };
 
 describe("enableAutoSave", () => {
   it("pre-checks multi-kill, round win and goal the first time", () => {
     expect(enableAutoSave(off)).toEqual({ ...off, enabled: true, cs2_multikill: true, cs2_round_win: true, rl_goal: true });
+  });
+  it("keeps a Rocket League-only choice", () => {
+    const mine = { ...off, rl_demo: true };
+    expect(enableAutoSave(mine)).toEqual({ ...mine, enabled: true });
   });
   it("keeps the user's choices when any trigger is already set", () => {
     const mine = { ...off, laugh: true };

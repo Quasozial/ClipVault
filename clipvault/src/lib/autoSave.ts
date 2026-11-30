@@ -1,6 +1,17 @@
 import type { AutoSave } from "../api";
 
-const TRIGGERS = ["cs2_kill", "cs2_multikill", "cs2_round_win", "rl_goal", "laugh", "manual"] as const;
+const TRIGGERS = [
+  "cs2_kill",
+  "cs2_multikill",
+  "cs2_round_win",
+  "rl_goal",
+  "rl_assist",
+  "rl_save",
+  "rl_epic_save",
+  "rl_demo",
+  "laugh",
+  "manual",
+] as const;
 
 /** Turns auto-save on; the first time (no trigger chosen) pre-checks multi-kill, round win and goal. */
 export function enableAutoSave(a: AutoSave): AutoSave {
