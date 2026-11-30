@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   api,
   isMock,
@@ -44,20 +44,41 @@ import { moveRunning, startImport, useImport } from "../lib/stores";
 import { reportError, toast } from "../lib/toast";
 import { checkForUpdates, openUpdateDialog, useUpdater } from "../lib/updater";
 import { getVersion } from "@tauri-apps/api/app";
+import { matches, slug, type SearchHit } from "../lib/settingsSearch";
+import {
+  Highlight,
+  SearchContext,
+  SectionContext,
+  SectionIcon,
+  SettingsShell,
+  useSearchHits,
+  type SectionMeta,
+  type SettingsShellProps,
+} from "../components/SettingsShell";
 
-const SECTIONS = [
-  ["storage", "Clips & storage"],
-  ["capture", "Capture"],
-  ["audio", "Audio"],
-  ["video", "Video"],
-  ["hotkeys", "Hotkeys"],
-  ["games", "Games"],
-  ["rocket-league", "Rocket League"],
-  ["cs2", "Counter-Strike 2"],
-  ["auto-save", "Auto-save"],
-  ["general", "General"],
-  ["import", "Import"],
-] as const;
+const SECTIONS: SectionMeta[] = [
+  { id: "storage", label: "Clips & storage", group: "Recording" },
+  { id: "capture", label: "Capture", group: "Recording" },
+  { id: "audio", label: "Audio", group: "Recording" },
+  { id: "video", label: "Video", group: "Recording" },
+  { id: "hotkeys", label: "Hotkeys", group: "Controls" },
+  { id: "auto-save", label: "Auto-save", group: "Controls" },
+  { id: "games", label: "Games", group: "Games" },
+  { id: "rocket-league", label: "Rocket League", group: "Games" },
+  { id: "cs2", label: "Counter-Strike 2", group: "Games" },
+  { id: "general", label: "General", group: "App" },
+  { id: "import", label: "Import", group: "App" },
+];
+
+/** Settings fields shown in each section (for the unsaved-changes dot). */
+const SECTION_FIELDS: Record<string, (keyof SettingsT)[]> = {
+  storage: ["save_length_s", "output_height", "fps", "capture_dir"],
+  capture: ["max_save_length_s", "encoder", "bitrate_kbps", "monitor_id", "game_capture", "desktop_capture", "compress_clips", "buffer_dir"],
+  audio: ["output_device", "mic_device", "mic_enabled", "discord_split", "laugh_enabled", "laugh_threshold_dbfs"],
+  hotkeys: ["hotkey_save", "hotkey_mark", "hotkey_toggle_desktop"],
+  "auto-save": ["auto_save"],
+  general: ["start_with_windows"],
+};
 
 /** Encoder choices: "Automatic", then what this PC can run, plus the saved
  * choice when this PC cannot run it (so the select never shows blank). */
@@ -74,12 +95,46 @@ const HOTKEYS: [HotkeyAction, keyof SettingsT, string, string][] = [
   ["ToggleDesktop", "hotkey_toggle_desktop", "Desktop capture", "Turns recording the desktop on or off."],
 ];
 
-function Section(props: { id: string; title: string; intro?: ReactNode; children: ReactNode }) {
+function Section(props: {
+  id: string;
+  title: string;
+  intro?: ReactNode;
+  /** Extra words people may search for. */
+  keywords?: string;
+  /** Children are laid out by the section itself, not as rows. */
+  bare?: boolean;
+  children: ReactNode;
+}) {
+  const { q, cursor } = useContext(SearchContext);
+  const intro = typeof props.intro === "string" ? props.intro : "";
+  const matched = Boolean(q) && matches(q, props.title, intro, props.keywords);
+  const id = `s-${props.id}`;
   return (
-    <section className="s-section" id={`s-${props.id}`} aria-labelledby={`s-${props.id}-h`}>
-      <h2 id={`s-${props.id}-h`}>{props.title}</h2>
-      {props.intro && <p className="s-intro">{props.intro}</p>}
-      <div className="s-rows">{props.children}</div>
+    <section
+      className={`s-section${cursor === id ? " is-cursor" : ""}`}
+      id={id}
+      aria-labelledby={`${id}-h`}
+      data-search={q ? (matched ? "section" : "rows") : undefined}
+      data-sk="section"
+      data-sk-section={props.id}
+      data-sk-label={props.title}
+      data-sk-hint={intro}
+      data-sk-kw={props.keywords}
+    >
+      <header className="s-head">
+        <span className="s-head-icon">
+          <SectionIcon id={props.id} size={18} />
+        </span>
+        <div>
+          <h2 id={`${id}-h`}>
+            <Highlight text={props.title} q={q} />
+          </h2>
+          {props.intro && <p className="s-intro">{intro ? <Highlight text={intro} q={q} /> : props.intro}</p>}
+        </div>
+      </header>
+      <SectionContext.Provider value={{ id: props.id, title: props.title, matched: !q || matched }}>
+        {props.bare ? props.children : <div className="s-rows">{props.children}</div>}
+      </SectionContext.Provider>
     </section>
   );
 }
@@ -98,7 +153,7 @@ function UpdateRow() {
       ? `Up to date (checked ${upToDateAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}).`
       : "Checks for new versions automatically.";
   return (
-    <Row label={`Version ${version ?? "–"}`} hint={hint}>
+    <Row label={`Version ${version ?? "–"}`} hint={hint} keywords="update upgrade check new version">
       {found ? (
         <button type="button" className="btn btn-primary" onClick={openUpdateDialog}>
           Update to {found.version}
@@ -117,12 +172,32 @@ function UpdateRow() {
   );
 }
 
-function Row(props: { label: ReactNode; hint?: ReactNode; children: ReactNode; htmlFor?: string }) {
+function Row(props: { label: string; hint?: string; children: ReactNode; htmlFor?: string; keywords?: string }) {
+  const { q, cursor } = useContext(SearchContext);
+  const sec = useContext(SectionContext);
+  // Ids stay put while a label's trailing number loads ("Version –" → "Version 0.3.0").
+  const id = `r-${sec.id}-${slug(props.label.replace(/[\d.–-]+$/, ""))}`;
+  const visible = !q || sec.matched || matches(q, sec.title, props.label, props.hint, props.keywords);
   return (
-    <div className="s-row">
+    <div
+      className={`s-row${cursor === id ? " is-cursor" : ""}`}
+      id={id}
+      hidden={!visible}
+      data-sk="row"
+      data-sk-section={sec.id}
+      data-sk-label={props.label}
+      data-sk-hint={props.hint}
+      data-sk-kw={props.keywords}
+    >
       <div className="s-label">
-        <label htmlFor={props.htmlFor}>{props.label}</label>
-        {props.hint && <small>{props.hint}</small>}
+        <label htmlFor={props.htmlFor}>
+          <Highlight text={props.label} q={q} />
+        </label>
+        {props.hint && (
+          <small>
+            <Highlight text={props.hint} q={q} />
+          </small>
+        )}
       </div>
       <div className="s-control">{props.children}</div>
     </div>
@@ -208,9 +283,13 @@ function StorageSection(props: { draft: SettingsT; onChange(next: SettingsT): vo
   };
 
   return (
-    <section className="s-section" id="s-storage" aria-labelledby="s-storage-h">
-      <h2 id="s-storage-h">Clips & storage</h2>
-      <p className="s-intro">Higher settings make better-looking clips. Lower settings go easier on your PC and make smaller files.</p>
+    <Section
+      id="storage"
+      title="Clips & storage"
+      intro="Higher settings make better-looking clips. Lower settings go easier on your PC and make smaller files."
+      keywords="length duration seconds quality resolution fps frame rate size estimate disk space drive free folder location path move"
+      bare
+    >
 
       <div className="cs-picks">
         <Pick id="cs-len" label="Length" value={length} onChange={(v) => onChange(withLength(draft, Number(v)))}>
@@ -314,7 +393,7 @@ function StorageSection(props: { draft: SettingsT; onChange(next: SettingsT): vo
       </div>
       <p className="cs-location-hint">Takes effect when you save. ClipVault then offers to move your clips from the old folder.</p>
       <MoveStatusPanel />
-    </section>
+    </Section>
   );
 }
 
@@ -371,7 +450,7 @@ function GamesSection() {
   };
 
   return (
-    <Section id="games" title="Games" intro="ClipVault records while one of the enabled games is running.">
+    <Section id="games" title="Games" intro="ClipVault records while one of the enabled games is running." keywords="add program process exe detect">
       <div className="games">
         {games === null && <p className="muted">Loading…</p>}
         {games?.length === 0 && <p className="muted">No games yet. Start a game, then add it from the running programs.</p>}
@@ -456,6 +535,7 @@ function RocketLeagueSection() {
     <Section
       id="rocket-league"
       title="Rocket League"
+      keywords="rl stats api goal markers port ini"
       intro="The Stats API lets ClipVault place a marker for every goal. It is a setting inside Rocket League's own files."
     >
       <dl className="rl-facts">
@@ -522,16 +602,17 @@ function AutoSaveSection({ value, onChange }: { value: AutoSave; onChange(next: 
     <Section
       id="auto-save"
       title="Auto-save"
+      keywords="automatic events trigger"
       intro={'Saves a clip on its own when one of these happens. Only while a game is being recorded. Auto-saved clips get the tag "auto".'}
     >
-      <Row label="Save clips automatically on events">
+      <Row label="Save clips automatically on events" keywords="on off enable">
         <Toggle
           checked={value.enabled}
           onChange={(v) => onChange(v ? enableAutoSave(value) : { ...value, enabled: false })}
           label={value.enabled ? "On" : "Off"}
         />
       </Row>
-      <Row label="Counter-Strike 2" hint="Kills in one round end up in one clip, saved after the round ends.">
+      <Row label="Counter-Strike 2" keywords="cs2 kill multi-kill round win" hint="Kills in one round end up in one clip, saved after the round ends.">
         <div className="autosave-checks">
           {check("cs2_kill", "Every kill")}
           {check(
@@ -555,16 +636,16 @@ function AutoSaveSection({ value, onChange }: { value: AutoSave; onChange(next: 
           {check("cs2_round_win", "Round win")}
         </div>
       </Row>
-      <Row label="Rocket League">
+      <Row label="Rocket League" keywords="rl goal">
         <div className="autosave-checks">{check("rl_goal", "Goal")}</div>
       </Row>
-      <Row label="Other">
+      <Row label="Other" keywords="laugh manual marker">
         <div className="autosave-checks">
           {check("laugh", "Laugh")}
           {check("manual", "Manual marker (hotkey)")}
         </div>
       </Row>
-      <Row label="Wait after the last event" hint="2 to 30 seconds, so what happens next is in the clip too." htmlFor="as-wait">
+      <Row label="Wait after the last event" keywords="delay seconds" hint="2 to 30 seconds, so what happens next is in the clip too." htmlFor="as-wait">
         <div className="with-unit">
           <input
             id="as-wait"
@@ -617,6 +698,7 @@ function Cs2Section() {
     <Section
       id="cs2"
       title="Counter-Strike 2"
+      keywords="cs cs2 csgo gsi game state integration kills round cfg"
       intro="CS2's Game State Integration lets ClipVault place a marker for your kills and round wins. It needs a small file in CS2's cfg folder."
     >
       <dl className="rl-facts">
@@ -687,6 +769,7 @@ function ImportSection({ onImported }: { onImported(): void }) {
     <Section
       id="import"
       title="Import from SteelSeries Moments"
+      keywords="steelseries gg moments migrate library"
       intro="Adds your Moments clips with their titles, tags, trims and markers. The files stay where they are. Running it again only adds clips that are new since last time."
     >
       <div className="row-actions">
@@ -811,30 +894,56 @@ export function Settings({ section }: { section?: string }) {
     };
   }, []);
 
-  useEffect(() => {
-    if (section && draft) document.getElementById(`s-${section}`)?.scrollIntoView({ block: "start" });
-  }, [section, Boolean(draft)]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [query, setQuery] = useState("");
+  const [cursor, setCursor] = useState<string | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const root = useRef<HTMLDivElement>(null);
 
   // Marks the section being read in the nav: the last one whose heading has
   // passed the top third of the scroller (the final one once scrolled to the end).
   const scroller = useRef<HTMLDivElement>(null);
-  const [active, setActive] = useState<string>(section ?? SECTIONS[0][0]);
+  const [active, setActive] = useState<string>(section ?? SECTIONS[0].id);
   // A section picked in the nav stays marked until the user scrolls by hand
   // (near the end, short sections cannot reach the top).
   const picked = useRef<string | null>(section ?? null);
   const loaded = Boolean(draft);
+  const hits = useSearchHits(root, query, loaded);
+
+  useEffect(() => {
+    if (!section || !draft) return;
+    setActive(section);
+    picked.current = section;
+    document.getElementById(`s-${section}`)?.scrollIntoView({ block: "start" });
+  }, [section, Boolean(draft)]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Ctrl+K, Ctrl+F or "/" focus the search (not while a hotkey is being recorded).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector(".hotkey-btn.is-recording, dialog[open]")) return;
+      const typing = e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable='true']");
+      const combo = (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "k" || e.key === "f");
+      if (combo || (e.key === "/" && !typing)) {
+        e.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   useEffect(() => {
     const el = scroller.current;
     if (!el) return;
     const update = () => {
       if (picked.current) return setActive(picked.current);
       const top = el.getBoundingClientRect().top + el.clientHeight / 3;
-      let cur: string = SECTIONS[0][0];
-      for (const [id] of SECTIONS) {
+      let cur: string = SECTIONS[0].id;
+      for (const { id } of SECTIONS) {
         const s = document.getElementById(`s-${id}`);
-        if (s && s.getBoundingClientRect().top <= top) cur = id;
+        if (s && !s.hidden && s.offsetParent && s.getBoundingClientRect().top <= top) cur = id;
       }
-      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 2) cur = SECTIONS[SECTIONS.length - 1][0];
+      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 2 && el.scrollHeight > el.clientHeight) cur = SECTIONS[SECTIONS.length - 1].id;
       setActive(cur);
     };
     const manual = () => {
@@ -853,7 +962,7 @@ export function Settings({ section }: { section?: string }) {
       el.removeEventListener("keydown", manual);
       el.removeEventListener("pointerdown", manual);
     };
-  }, [loaded]);
+  }, [loaded, query]);
 
   if (!draft || !saved) {
     if (loadError) {
@@ -923,223 +1032,267 @@ export function Settings({ section }: { section?: string }) {
     return e ? `${e.accelerator} could not be registered: ${e.reason}` : undefined;
   };
 
-  return (
-    <div className="settings" ref={scroller}>
-      {move && <MoveClipsDialog {...move} onClose={() => setMove(null)} />}
-      <nav className="s-nav" aria-label="Settings sections">
-        {SECTIONS.map(([id, label]) => (
-          <a
-            key={id}
-            href={`#/settings/${id}`}
-            aria-current={active === id ? "location" : undefined}
-            onClick={(e) => {
-              e.preventDefault();
-              picked.current = id;
-              setActive(id);
-              document.getElementById(`s-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
-            }}
-          >
-            {label}
-          </a>
-        ))}
-      </nav>
+  const dirtySections = new Set(
+    Object.entries(SECTION_FIELDS)
+      .filter(([, keys]) => keys.some((k) => JSON.stringify(draft[k]) !== JSON.stringify(saved[k])))
+      .map(([id]) => id),
+  );
+  const smooth: ScrollBehavior = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
 
-      <div className="s-body">
-        <StorageSection
-          draft={draft}
-          onChange={(next) => {
-            setDraft(next);
-            setSaveError(null);
-          }}
-        />
-        <Section id="capture" title="Capture">
-          <Row label="Longest clip" hint="Upper limit for the clip length (set under Clips & storage); up to 600 seconds." htmlFor="maxlen">
-            <div className="with-unit">
-              <input
-                id="maxlen"
-                type="number"
-                min={5}
-                max={600}
-                value={draft.max_save_length_s}
-                onChange={(e) => set("max_save_length_s", Number(e.target.value))}
-              />
-              <span>s</span>
-            </div>
-          </Row>
-          <Row
-            label="Encoder"
-            hint={
-              encoders && !encoders.auto.hardware
-                ? "No graphics card encoder found: recording uses the CPU. Lower resolution or frame rate if games stutter."
-                : "Only encoders that work on this PC are listed. Automatic picks the best one."
-            }
-            htmlFor="enc"
-          >
-            <select id="enc" value={draft.encoder} onChange={(e) => set("encoder", e.target.value as Encoder)}>
-              {encoderOptions(encoders, draft.encoder).map(([v, l]) => (
-                <option key={v} value={v}>
-                  {l}
-                </option>
-              ))}
-            </select>
-          </Row>
-          <Row
-            label="Max bitrate"
-            hint="2 to 150 Mbit/s. Recording is quality-based and stays below this; quiet scenes use far less."
-            htmlFor="br"
-          >
-            <div className="with-unit">
-              <input
-                id="br"
-                type="number"
-                min={2}
-                max={150}
-                step={1}
-                value={Math.round(draft.bitrate_kbps / 1000)}
-                onChange={(e) => set("bitrate_kbps", Math.round(Number(e.target.value) * 1000))}
-              />
-              <span>Mbit/s</span>
-            </div>
-          </Row>
-          <Row label="Monitor" htmlFor="mon" hint="Desktop recording, and games when Game capture is Whole monitor.">
-            <div className="inline">
-              <select id="mon" value={draft.monitor_id ?? ""} onChange={(e) => set("monitor_id", e.target.value || null)}>
-                <option value="">Primary display</option>
-                {displays.map((d, i) => (
-                  <option key={d.id} value={d.id}>
-                    {displayLabel(d, i)}
+  const pick = (id: string) => {
+    picked.current = id;
+    setActive(id);
+    // While searching, clear the filter first so the whole section is there to land on.
+    if (query) setQuery("");
+    requestAnimationFrame(() =>
+      document.getElementById(`s-${id}`)?.scrollIntoView({ behavior: query ? "auto" : smooth, block: "start" }),
+    );
+  };
+
+  /** Clears the search, shows the setting in its section, flashes it and focuses its control. */
+  const jump = (hit: SearchHit) => {
+    setQuery("");
+    setCursor(null);
+    picked.current = hit.section;
+    setActive(hit.section);
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        const el = document.getElementById(hit.id);
+        if (!el) return;
+        el.scrollIntoView({ behavior: smooth, block: hit.kind === "row" ? "center" : "start" });
+        el.classList.remove("s-flash");
+        void el.offsetWidth;
+        el.classList.add("s-flash");
+        window.setTimeout(() => el.classList.remove("s-flash"), 1800);
+        if (hit.kind === "row") el.querySelector<HTMLElement>("input, select, textarea, button")?.focus({ preventScroll: true });
+      }),
+    );
+  };
+
+  const shellProps: Omit<SettingsShellProps, "children"> = {
+    sections: SECTIONS,
+    active,
+    onPick: pick,
+    query,
+    onQuery: (q) => {
+      setQuery(q);
+      if (!q) setCursor(null);
+      if (q) scroller.current?.scrollTo({ top: 0 });
+    },
+    searchRef,
+    hits,
+    cursor,
+    onCursor: setCursor,
+    onJump: jump,
+    dirty: dirtySections,
+    scrollerRef: scroller,
+  };
+
+  return (
+    <div className="settings-root" ref={root}>
+      {move && <MoveClipsDialog {...move} onClose={() => setMove(null)} />}
+      <SearchContext.Provider value={{ q: query, cursor }}>
+        <SettingsShell {...shellProps}>
+          <StorageSection
+            draft={draft}
+            onChange={(next) => {
+              setDraft(next);
+              setSaveError(null);
+            }}
+          />
+          <Section id="capture" title="Capture">
+            <Row keywords="maximum length duration" label="Longest clip" hint="Upper limit for the clip length (set under Clips & storage); up to 600 seconds." htmlFor="maxlen">
+              <div className="with-unit">
+                <input
+                  id="maxlen"
+                  type="number"
+                  min={5}
+                  max={600}
+                  value={draft.max_save_length_s}
+                  onChange={(e) => set("max_save_length_s", Number(e.target.value))}
+                />
+                <span>s</span>
+              </div>
+            </Row>
+            <Row
+              label="Encoder"
+              keywords="nvenc amf quicksync qsv gpu cpu x264 h264 hevc h265 av1 codec"
+              hint={
+                encoders && !encoders.auto.hardware
+                  ? "No graphics card encoder found: recording uses the CPU. Lower resolution or frame rate if games stutter."
+                  : "Only encoders that work on this PC are listed. Automatic picks the best one."
+              }
+              htmlFor="enc"
+            >
+              <select id="enc" value={draft.encoder} onChange={(e) => set("encoder", e.target.value as Encoder)}>
+                {encoderOptions(encoders, draft.encoder).map(([v, l]) => (
+                  <option key={v} value={v}>
+                    {l}
                   </option>
                 ))}
               </select>
-              {monitor?.hdr && (
-                <span className="badge" title="HDR is on for this display">
-                  HDR
-                </span>
-              )}
-            </div>
-          </Row>
-          <Row
-            label="Game capture"
-            htmlFor="gcap"
-            hint="Game window records only the game: no desktop, no pop-ups, black while it is minimized. Whole monitor records everything on the game's screen."
-          >
-            <select id="gcap" value={draft.game_capture} onChange={(e) => set("game_capture", e.target.value as "Window" | "Monitor")}>
-              <option value="Window">Game window (like OBS)</option>
-              <option value="Monitor">Whole monitor</option>
-            </select>
-          </Row>
-          <Row label="Desktop capture" hint="Record the desktop when no game is running. Also on the hotkey and the tray menu.">
-            <Toggle checked={draft.desktop_capture} onChange={(v) => set("desktop_capture", v)} label={draft.desktop_capture ? "On" : "Off"} />
-          </Row>
-          <Row
-            label="Compress saved clips"
-            hint="Re-encodes clips to AV1 in the background, usually a third of the size or less. Waits while a game is recording."
-          >
-            <Toggle checked={draft.compress_clips} onChange={(v) => set("compress_clips", v)} label={draft.compress_clips ? "On" : "Off"} />
-          </Row>
-          <Row label="Buffer folder" hint="Rolling recording before a save, kept in a ClipVault-buffer subfolder. A fast drive helps." htmlFor="bdir">
-            <input id="bdir" className="path-input" value={draft.buffer_dir} onChange={(e) => set("buffer_dir", e.target.value)} spellCheck={false} />
-          </Row>
-        </Section>
+            </Row>
+            <Row
+              label="Max bitrate"
+              keywords="quality mbps kbps"
+              hint="2 to 150 Mbit/s. Recording is quality-based and stays below this; quiet scenes use far less."
+              htmlFor="br"
+            >
+              <div className="with-unit">
+                <input
+                  id="br"
+                  type="number"
+                  min={2}
+                  max={150}
+                  step={1}
+                  value={Math.round(draft.bitrate_kbps / 1000)}
+                  onChange={(e) => set("bitrate_kbps", Math.round(Number(e.target.value) * 1000))}
+                />
+                <span>Mbit/s</span>
+              </div>
+            </Row>
+            <Row label="Monitor" keywords="display screen" htmlFor="mon" hint="Desktop recording, and games when Game capture is Whole monitor.">
+              <div className="inline">
+                <select id="mon" value={draft.monitor_id ?? ""} onChange={(e) => set("monitor_id", e.target.value || null)}>
+                  <option value="">Primary display</option>
+                  {displays.map((d, i) => (
+                    <option key={d.id} value={d.id}>
+                      {displayLabel(d, i)}
+                    </option>
+                  ))}
+                </select>
+                {monitor?.hdr && (
+                  <span className="badge" title="HDR is on for this display">
+                    HDR
+                  </span>
+                )}
+              </div>
+            </Row>
+            <Row
+              label="Game capture"
+              keywords="window monitor obs"
+              htmlFor="gcap"
+              hint="Game window records only the game: no desktop, no pop-ups, black while it is minimized. Whole monitor records everything on the game's screen."
+            >
+              <select id="gcap" value={draft.game_capture} onChange={(e) => set("game_capture", e.target.value as "Window" | "Monitor")}>
+                <option value="Window">Game window (like OBS)</option>
+                <option value="Monitor">Whole monitor</option>
+              </select>
+            </Row>
+            <Row label="Desktop capture" keywords="tray record desktop" hint="Record the desktop when no game is running. Also on the hotkey and the tray menu.">
+              <Toggle checked={draft.desktop_capture} onChange={(v) => set("desktop_capture", v)} label={draft.desktop_capture ? "On" : "Off"} />
+            </Row>
+            <Row
+              label="Compress saved clips"
+              keywords="av1 shrink size re-encode"
+              hint="Re-encodes clips to AV1 in the background, usually a third of the size or less. Waits while a game is recording."
+            >
+              <Toggle checked={draft.compress_clips} onChange={(v) => set("compress_clips", v)} label={draft.compress_clips ? "On" : "Off"} />
+            </Row>
+            <Row label="Buffer folder" keywords="replay buffer temp drive path" hint="Rolling recording before a save, kept in a ClipVault-buffer subfolder. A fast drive helps." htmlFor="bdir">
+              <input id="bdir" className="path-input" value={draft.buffer_dir} onChange={(e) => set("buffer_dir", e.target.value)} spellCheck={false} />
+            </Row>
+          </Section>
 
-        <Section id="audio" title="Audio">
-          <Row label="Game audio from" htmlFor="out">
-            <select id="out" value={draft.output_device ?? ""} onChange={(e) => set("output_device", e.target.value || null)}>
-              <option value="">Default output</option>
-              {outputs.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                  {d.is_default ? " (default)" : ""}
-                </option>
-              ))}
-            </select>
-          </Row>
-          <Row label="Microphone" htmlFor="mic">
-            <select id="mic" value={draft.mic_device ?? ""} onChange={(e) => set("mic_device", e.target.value || null)} disabled={!draft.mic_enabled}>
-              <option value="">Default microphone</option>
-              {inputs.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                  {d.is_default ? " (default)" : ""}
-                </option>
-              ))}
-            </select>
-          </Row>
-          <Row label="Record microphone">
-            <Toggle checked={draft.mic_enabled} onChange={(v) => set("mic_enabled", v)} label={draft.mic_enabled ? "On" : "Off"} />
-          </Row>
-          <Row label="Discord on its own track" hint="Keeps voice chat separate from game sound in saved clips.">
-            <Toggle checked={draft.discord_split} onChange={(v) => set("discord_split", v)} label={draft.discord_split ? "On" : "Off"} />
-          </Row>
-          <Row label="Laugh markers" hint="Marks moments when the mic gets louder than the threshold.">
-            <Toggle checked={draft.laugh_enabled} onChange={(v) => set("laugh_enabled", v)} label={draft.laugh_enabled ? "On" : "Off"} />
-          </Row>
-          <Row label="Laugh threshold" hint="Drag the line. Talk normally, then laugh: set it between the two.">
-            <MicMeter
-              threshold={Math.round(draft.laugh_threshold_dbfs)}
-              onThreshold={(v) => set("laugh_threshold_dbfs", v)}
-              disabled={!draft.mic_enabled}
-            />
-          </Row>
-        </Section>
-
-        <Section id="video" title="Video">
-          <Row label="HDR" hint="Read from Windows for the recorded monitor.">
-            <span className="value">
-              {monitor ? (
-                monitor.hdr ? (
-                  <>
-                    <span className="badge">HDR</span> On for {monitor.width}×{monitor.height}
-                  </>
-                ) : (
-                  "Off"
-                )
-              ) : (
-                "Unknown"
-              )}
-            </span>
-          </Row>
-        </Section>
-
-        <Section id="hotkeys" title="Hotkeys" intro="Click a shortcut, then press the new keys. They work while a game has focus.">
-          {HOTKEYS.map(([action, key, label, hint]) => (
-            <Row key={action} label={label} hint={hint}>
-              <HotkeyRecorder
-                label={label}
-                value={draft[key] as string}
-                onChange={(v) => {
-                  set(key, v as never);
-                  setHotkeyErrors((errs) => errs.filter((x) => x.action !== action));
-                }}
-                error={hkError(action)}
+          <Section id="audio" title="Audio">
+            <Row label="Game audio from" keywords="output speakers headphones sound device" htmlFor="out">
+              <select id="out" value={draft.output_device ?? ""} onChange={(e) => set("output_device", e.target.value || null)}>
+                <option value="">Default output</option>
+                {outputs.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                    {d.is_default ? " (default)" : ""}
+                  </option>
+                ))}
+              </select>
+            </Row>
+            <Row label="Microphone" keywords="mic input device" htmlFor="mic">
+              <select id="mic" value={draft.mic_device ?? ""} onChange={(e) => set("mic_device", e.target.value || null)} disabled={!draft.mic_enabled}>
+                <option value="">Default microphone</option>
+                {inputs.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                    {d.is_default ? " (default)" : ""}
+                  </option>
+                ))}
+              </select>
+            </Row>
+            <Row label="Record microphone" keywords="mic voice">
+              <Toggle checked={draft.mic_enabled} onChange={(v) => set("mic_enabled", v)} label={draft.mic_enabled ? "On" : "Off"} />
+            </Row>
+            <Row label="Discord on its own track" keywords="voice chat separate audio track" hint="Keeps voice chat separate from game sound in saved clips.">
+              <Toggle checked={draft.discord_split} onChange={(v) => set("discord_split", v)} label={draft.discord_split ? "On" : "Off"} />
+            </Row>
+            <Row label="Laugh markers" keywords="mic loud" hint="Marks moments when the mic gets louder than the threshold.">
+              <Toggle checked={draft.laugh_enabled} onChange={(v) => set("laugh_enabled", v)} label={draft.laugh_enabled ? "On" : "Off"} />
+            </Row>
+            <Row label="Laugh threshold" keywords="mic level meter db sensitivity" hint="Drag the line. Talk normally, then laugh: set it between the two.">
+              <MicMeter
+                threshold={Math.round(draft.laugh_threshold_dbfs)}
+                onThreshold={(v) => set("laugh_threshold_dbfs", v)}
+                disabled={!draft.mic_enabled}
               />
             </Row>
-          ))}
-        </Section>
+          </Section>
 
-        <GamesSection />
-        <RocketLeagueSection />
-        <Cs2Section />
-        <AutoSaveSection value={draft.auto_save} onChange={(v) => set("auto_save", v)} />
+          <Section id="video" title="Video">
+            <Row label="HDR" keywords="high dynamic range display" hint="Read from Windows for the recorded monitor.">
+              <span className="value">
+                {monitor ? (
+                  monitor.hdr ? (
+                    <>
+                      <span className="badge">HDR</span> On for {monitor.width}×{monitor.height}
+                    </>
+                  ) : (
+                    "Off"
+                  )
+                ) : (
+                  "Unknown"
+                )}
+              </span>
+            </Row>
+          </Section>
 
-        <Section id="general" title="General">
-          <Row label="Start with Windows" hint="Starts in the tray when you sign in.">
-            <Toggle checked={draft.start_with_windows} onChange={(v) => set("start_with_windows", v)} label={draft.start_with_windows ? "On" : "Off"} />
-          </Row>
-          <UpdateRow />
-          <Row label="Log files" hint="Send these when reporting a problem.">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void api.openLogsFolder().catch((e) => reportError("Could not open the log folder", e))}
-            >
-              Open logs folder
-            </button>
-          </Row>
-        </Section>
+          <Section id="hotkeys" title="Hotkeys" intro="Click a shortcut, then press the new keys. They work while a game has focus.">
+            {HOTKEYS.map(([action, key, label, hint]) => (
+              <Row key={action} label={label} hint={hint} keywords="shortcut keybind keyboard">
+                <HotkeyRecorder
+                  label={label}
+                  value={draft[key] as string}
+                  onChange={(v) => {
+                    set(key, v as never);
+                    setHotkeyErrors((errs) => errs.filter((x) => x.action !== action));
+                  }}
+                  error={hkError(action)}
+                />
+              </Row>
+            ))}
+          </Section>
 
-        <ImportSection onImported={fetchSettings} />
-      </div>
+          <GamesSection />
+          <RocketLeagueSection />
+          <Cs2Section />
+          <AutoSaveSection value={draft.auto_save} onChange={(v) => set("auto_save", v)} />
+
+          <Section id="general" title="General">
+            <Row label="Start with Windows" keywords="autostart startup boot login tray" hint="Starts in the tray when you sign in.">
+              <Toggle checked={draft.start_with_windows} onChange={(v) => set("start_with_windows", v)} label={draft.start_with_windows ? "On" : "Off"} />
+            </Row>
+            <UpdateRow />
+            <Row label="Log files" keywords="logs debug bug report problem" hint="Send these when reporting a problem.">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void api.openLogsFolder().catch((e) => reportError("Could not open the log folder", e))}
+              >
+                Open logs folder
+              </button>
+            </Row>
+          </Section>
+
+          <ImportSection onImported={fetchSettings} />
+        </SettingsShell>
+      </SearchContext.Provider>
 
       {(dirty || saveError) && (
         <div className={`savebar${saveError ? " has-error" : ""}`} role="region" aria-label="Unsaved changes">
