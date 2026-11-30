@@ -13,7 +13,7 @@ import { reportError } from "./lib/toast";
 
 // ----- payload types (snake_case, as serialized by Rust) -----
 
-export type MarkerKind = "saved" | "goal" | "laugh" | "manual" | "imported" | "kill" | "round_win";
+export type MarkerKind = "saved" | "goal" | "laugh" | "manual" | "imported" | "kill" | "round_win" | "assist" | "save" | "demo";
 
 export interface Marker {
   t_s: number;
@@ -170,7 +170,12 @@ export interface AutoSave {
   /** Kills in one round that count as a multi-kill (2–5). */
   cs2_multikill_min: number;
   cs2_round_win: boolean;
+  /** Rocket League, your own plays only. */
   rl_goal: boolean;
+  rl_assist: boolean;
+  rl_save: boolean;
+  rl_epic_save: boolean;
+  rl_demo: boolean;
   laugh: boolean;
   manual: boolean;
 }

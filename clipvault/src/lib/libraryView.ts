@@ -6,7 +6,7 @@ import type { Clip } from "../api";
  */
 
 export type LibrarySort = "newest" | "oldest" | "longest" | "largest" | "markers";
-export type MarkerFacet = "goal" | "laugh" | "manual" | "imported" | "kill" | "round_win";
+export type MarkerFacet = "goal" | "laugh" | "manual" | "imported" | "kill" | "round_win" | "assist" | "save" | "demo";
 type Facet = "game" | "markers" | "tags" | "starred";
 
 export interface LibraryFilter {
@@ -107,7 +107,7 @@ export function applyView(all: Clip[], f: LibraryFilter, sort: LibrarySort): Cli
 
 const BASE_MARKERS: MarkerFacet[] = ["goal", "laugh", "manual"];
 /** Listed only when some clip has one (imported clips, CS2 events). */
-const OPTIONAL_MARKERS: MarkerFacet[] = ["kill", "round_win", "imported"];
+const OPTIONAL_MARKERS: MarkerFacet[] = ["kill", "round_win", "assist", "save", "demo", "imported"];
 
 export function facetCounts(all: Clip[], f: LibraryFilter, topTagCount = 8): Facets {
   const games = new Map<string, number>();

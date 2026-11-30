@@ -2,7 +2,8 @@
 //!
 //! RL (when `PacketSendRate > 0` in its stats ini) acts as a local TCP server
 //! (default port 49123) streaming JSON objects `{"Event": "...", "Data": ...}`.
-//! `GoalScored` events become "goal" markers on the [`EventBus`].
+//! Goals, and your own assists, saves, epic saves and demos (`StatfeedEvent`),
+//! become markers on the [`EventBus`] (see [`RlTracker`]).
 
 use crate::db::clips::MarkerKind;
 use crate::db::games::Game;
@@ -27,36 +28,138 @@ const INI_SECTION: &str = "[TAGame.MatchStatsExporter_TA]";
 pub struct RlEvent {
     pub kind: MarkerKind,
     pub label: String,
+    /// `Some` only for your own plays (see [`RlTracker`]).
+    pub trigger: Option<Trigger>,
 }
 
-/// Parses one stats-API message. `Data` may be an object or a JSON-encoded string.
-/// Only `GoalScored` yields an event.
-pub fn parse_message(raw: &str) -> Option<RlEvent> {
-    let v: Value = serde_json::from_str(raw).ok()?;
-    parse_value(&v)
+/// A player as the Stats API names one: `Name`, `Shortcut`, `TeamNum`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlayerRef {
+    name: String,
+    shortcut: i64,
+    team: i64,
 }
 
-fn parse_value(v: &Value) -> Option<RlEvent> {
-    if v.get("Event")?.as_str()? != "GoalScored" {
+fn player_ref(v: Option<&Value>) -> Option<PlayerRef> {
+    let v = v?;
+    let name = v.get("Name")?.as_str()?.trim().to_string();
+    if name.is_empty() {
         return None;
     }
-    let data = match v.get("Data") {
+    Some(PlayerRef {
+        name,
+        shortcut: v.get("Shortcut").and_then(Value::as_i64).unwrap_or(0),
+        team: v.get("TeamNum").and_then(Value::as_i64).unwrap_or(-1),
+    })
+}
+
+/// `Data` may be an object or a JSON-encoded string.
+fn data_of(v: &Value) -> Option<Value> {
+    match v.get("Data") {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
         Some(d) => Some(d.clone()),
         None => None,
-    };
-    let name = data
-        .as_ref()
-        .and_then(|d| d.get("Scorer"))
-        .and_then(|s| s.get("Name"))
-        .and_then(|n| n.as_str())
-        .map(str::trim)
-        .filter(|n| !n.is_empty());
-    let label = match name {
-        Some(n) => format!("Goal \u{2013} {n}"),
-        None => "Goal".to_string(),
-    };
-    Some(RlEvent { kind: MarkerKind::Goal, label })
+    }
+}
+
+/// Turns Stats API messages into markers. Remembers "you" (the player the
+/// client views, from `UpdateState`) so only your own plays carry a trigger.
+#[derive(Debug, Default)]
+pub struct RlTracker {
+    you: Option<PlayerRef>,
+    /// Notes already logged (unhandled statfeed names, match misses), so
+    /// each appears once per connection.
+    logged: std::collections::HashSet<String>,
+}
+
+/// Cap on distinct notes kept per connection.
+const MAX_LOGGED: usize = 64;
+
+impl RlTracker {
+    fn is_you(&self, p: Option<&PlayerRef>) -> bool {
+        matches!((&self.you, p), (Some(a), Some(b)) if a == b)
+    }
+
+    /// Why a play that could be yours did not match "you", when the miss
+    /// looks like a data problem rather than someone else's play.
+    fn mismatch_reason(&self, p: Option<&PlayerRef>) -> Option<&'static str> {
+        let p = p?;
+        match &self.you {
+            None => Some("no player seen in UpdateState yet"),
+            Some(you) if you.name == p.name && you != p => Some("same name as you, but slot or team differ"),
+            Some(_) => None,
+        }
+    }
+
+    /// Logs `note` once per connection.
+    fn note_once(&mut self, note: String) {
+        if self.logged.len() < MAX_LOGGED && self.logged.insert(note.clone()) {
+            tracing::info!("rl_stats: {note}");
+        }
+    }
+
+    /// Whether `p` is you; logs once when a miss looks like a data problem.
+    fn check_you(&mut self, what: &str, p: Option<&PlayerRef>) -> bool {
+        if self.is_you(p) {
+            return true;
+        }
+        if let Some(reason) = self.mismatch_reason(p) {
+            self.note_once(format!("{what} not counted as yours: {reason}"));
+        }
+        false
+    }
+
+    pub fn handle(&mut self, v: &Value) -> Vec<RlEvent> {
+        let Some(event) = v.get("Event").and_then(Value::as_str) else { return Vec::new() };
+        let data = data_of(v);
+        let data = data.as_ref();
+        match event {
+            "UpdateState" => {
+                let game = data.and_then(|d| d.get("Game"));
+                if game.and_then(|g| g.get("bHasTarget")).and_then(Value::as_bool) == Some(true)
+                    && let Some(t) = player_ref(game.and_then(|g| g.get("Target")))
+                {
+                    self.you = Some(t);
+                }
+                Vec::new()
+            }
+            "GoalScored" => {
+                let scorer = player_ref(data.and_then(|d| d.get("Scorer")));
+                let label = match &scorer {
+                    Some(p) => format!("Goal \u{2013} {}", p.name),
+                    None => "Goal".to_string(),
+                };
+                let trigger = self.check_you("goal", scorer.as_ref()).then_some(Trigger::RlGoal);
+                vec![RlEvent { kind: MarkerKind::Goal, label, trigger }]
+            }
+            "StatfeedEvent" => self.statfeed(data),
+            _ => Vec::new(),
+        }
+    }
+
+    fn statfeed(&mut self, data: Option<&Value>) -> Vec<RlEvent> {
+        let Some(name) = data.and_then(|d| d.get("EventName")).and_then(Value::as_str) else { return Vec::new() };
+        let main = player_ref(data.and_then(|d| d.get("MainTarget")));
+        let (kind, label, trigger) = match name.to_ascii_lowercase().as_str() {
+            "goal" => return Vec::new(), // GoalScored covers goals
+            "assist" => (MarkerKind::Assist, "Assist".to_string(), Trigger::RlAssist),
+            "save" => (MarkerKind::Save, "Save".to_string(), Trigger::RlSave),
+            "epicsave" => (MarkerKind::Save, "Epic save".to_string(), Trigger::RlEpicSave),
+            "demolish" => {
+                let victim = player_ref(data.and_then(|d| d.get("SecondaryTarget")));
+                let label = victim.map_or_else(|| "Demo".to_string(), |v| format!("Demo \u{2013} {}", v.name));
+                (MarkerKind::Demo, label, Trigger::RlDemo)
+            }
+            _ => {
+                self.note_once(format!("statfeed event {name:?} not handled"));
+                return Vec::new();
+            }
+        };
+        if !self.check_you(&label, main.as_ref()) {
+            return Vec::new();
+        }
+        vec![RlEvent { kind, label, trigger: Some(trigger) }]
+    }
 }
 
 /// Splits an undelimited byte stream into JSON values, keeping the unparsed tail.
@@ -146,6 +249,7 @@ pub async fn run_listener_with(
                 tracing::info!("rl_stats: connected to {addr}");
             }
             let mut framer = Framer::default();
+            let mut tracker = RlTracker::default();
             let mut chunk = [0u8; 8192];
             loop {
                 let n = tokio::select! {
@@ -159,8 +263,8 @@ pub async fn run_listener_with(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         for v in framer.feed(&chunk[..n]) {
-                            if let Some(ev) = parse_value(&v) {
-                                bus.push(BusEvent { at: SystemTime::now(), kind: ev.kind, label: ev.label, trigger: Some(Trigger::RlGoal) });
+                            for ev in tracker.handle(&v) {
+                                bus.push(BusEvent { at: SystemTime::now(), kind: ev.kind, label: ev.label, trigger: ev.trigger });
                             }
                         }
                     }
@@ -365,27 +469,197 @@ mod tests {
         assert_eq!(stats_port("[Other]\nPort=5\n"), None);
     }
 
+    fn feed(t: &mut RlTracker, raw: &str) -> Vec<RlEvent> {
+        serde_json::from_str::<Value>(raw).map(|v| t.handle(&v)).unwrap_or_default()
+    }
+
+    fn player(name: &str, shortcut: i64, team: i64) -> Value {
+        serde_json::json!({ "Name": name, "Shortcut": shortcut, "TeamNum": team })
+    }
+
+    fn update_state(target: Option<Value>) -> String {
+        let game = match target {
+            Some(t) => serde_json::json!({ "bHasTarget": true, "Target": t }),
+            None => serde_json::json!({ "bHasTarget": false, "Target": { "Name": "", "Shortcut": 0, "TeamNum": 0 } }),
+        };
+        serde_json::json!({ "Event": "UpdateState", "Data": { "Players": [], "Game": game } }).to_string()
+    }
+
+    fn statfeed(name: &str, main: Value, secondary: Option<Value>) -> String {
+        let mut data = serde_json::json!({ "EventName": name, "Type": "x", "MainTarget": main });
+        if let Some(s) = secondary {
+            data["SecondaryTarget"] = s;
+        }
+        serde_json::json!({ "Event": "StatfeedEvent", "Data": data }).to_string()
+    }
+
+    fn goal(scorer: Value) -> String {
+        serde_json::json!({ "Event": "GoalScored", "Data": { "Scorer": scorer } }).to_string()
+    }
+
+    fn me() -> Value {
+        player("Me", 1, 0)
+    }
+
+    fn tracking_me() -> RlTracker {
+        let mut t = RlTracker::default();
+        assert!(feed(&mut t, &update_state(Some(me()))).is_empty());
+        t
+    }
+
+    fn ev(kind: MarkerKind, label: &str, trigger: Option<Trigger>) -> RlEvent {
+        RlEvent { kind, label: label.into(), trigger }
+    }
+
     #[test]
     fn parse_goal_object_data() {
-        let e = parse_message(GOAL_OBJ).unwrap();
-        assert_eq!(e, RlEvent { kind: MarkerKind::Goal, label: format!("Goal {DASH} Bob") });
+        let mut t = RlTracker::default();
+        assert_eq!(feed(&mut t, GOAL_OBJ), vec![ev(MarkerKind::Goal, &format!("Goal {DASH} Bob"), None)]);
     }
 
     #[test]
     fn parse_goal_string_data() {
-        assert_eq!(parse_message(GOAL_STR).unwrap().label, format!("Goal {DASH} Ann"));
+        assert_eq!(feed(&mut RlTracker::default(), GOAL_STR)[0].label, format!("Goal {DASH} Ann"));
     }
 
     #[test]
     fn goal_without_scorer_is_plain_goal() {
-        assert_eq!(parse_message(r#"{"Event":"GoalScored","Data":{}}"#).unwrap().label, "Goal");
-        assert_eq!(parse_message(r#"{"Event":"GoalScored"}"#).unwrap().label, "Goal");
+        let mut t = tracking_me();
+        assert_eq!(feed(&mut t, r#"{"Event":"GoalScored","Data":{}}"#), vec![ev(MarkerKind::Goal, "Goal", None)]);
+        assert_eq!(feed(&mut t, r#"{"Event":"GoalScored"}"#)[0].label, "Goal");
     }
 
     #[test]
     fn ignores_other_events() {
-        assert!(parse_message(r#"{"Event":"UpdateState","Data":{}}"#).is_none());
-        assert!(parse_message("not json").is_none());
+        let mut t = RlTracker::default();
+        assert!(feed(&mut t, r#"{"Event":"BallHit","Data":{}}"#).is_empty());
+        assert!(feed(&mut t, "not json").is_empty());
+    }
+
+    #[test]
+    fn update_state_sets_you() {
+        let mut t = RlTracker::default();
+        assert!(feed(&mut t, &statfeed("Save", me(), None)).is_empty(), "no target yet");
+        feed(&mut t, &update_state(Some(me())));
+        assert_eq!(feed(&mut t, &statfeed("Save", me(), None)).len(), 1);
+    }
+
+    #[test]
+    fn own_save_is_trigger() {
+        assert_eq!(
+            feed(&mut tracking_me(), &statfeed("Save", me(), None)),
+            vec![ev(MarkerKind::Save, "Save", Some(Trigger::RlSave))]
+        );
+    }
+
+    #[test]
+    fn epic_save_label_and_trigger() {
+        assert_eq!(
+            feed(&mut tracking_me(), &statfeed("EpicSave", me(), None)),
+            vec![ev(MarkerKind::Save, "Epic save", Some(Trigger::RlEpicSave))]
+        );
+    }
+
+    #[test]
+    fn own_assist() {
+        assert_eq!(
+            feed(&mut tracking_me(), &statfeed("Assist", me(), None)),
+            vec![ev(MarkerKind::Assist, "Assist", Some(Trigger::RlAssist))]
+        );
+    }
+
+    #[test]
+    fn own_demo_names_victim() {
+        let mut t = tracking_me();
+        assert_eq!(
+            feed(&mut t, &statfeed("Demolish", me(), Some(player("PlayerB", 2, 1)))),
+            vec![ev(MarkerKind::Demo, &format!("Demo {DASH} PlayerB"), Some(Trigger::RlDemo))]
+        );
+        assert_eq!(feed(&mut t, &statfeed("Demolish", me(), None))[0].label, "Demo");
+    }
+
+    #[test]
+    fn others_statfeed_ignored() {
+        let mut t = tracking_me();
+        assert!(feed(&mut t, &statfeed("Save", player("Mate", 2, 0), None)).is_empty());
+        assert!(feed(&mut t, &statfeed("Demolish", player("Opp", 3, 1), Some(me()))).is_empty(), "being demoed is not yours");
+    }
+
+    #[test]
+    fn same_name_other_team_is_not_you() {
+        let mut t = tracking_me();
+        assert!(feed(&mut t, &statfeed("Save", player("Me", 1, 1), None)).is_empty());
+        assert!(feed(&mut t, &statfeed("Save", player("Me", 5, 0), None)).is_empty());
+    }
+
+    #[test]
+    fn own_goal_has_trigger() {
+        assert_eq!(
+            feed(&mut tracking_me(), &goal(me())),
+            vec![ev(MarkerKind::Goal, &format!("Goal {DASH} Me"), Some(Trigger::RlGoal))]
+        );
+    }
+
+    #[test]
+    fn opponent_goal_marker_without_trigger() {
+        assert_eq!(
+            feed(&mut tracking_me(), &goal(player("Opp", 3, 1))),
+            vec![ev(MarkerKind::Goal, &format!("Goal {DASH} Opp"), None)]
+        );
+    }
+
+    #[test]
+    fn no_target_no_triggers() {
+        let mut t = RlTracker::default();
+        assert_eq!(feed(&mut t, &goal(me()))[0].trigger, None);
+        assert!(feed(&mut t, &statfeed("Assist", me(), None)).is_empty());
+    }
+
+    #[test]
+    fn statfeed_goal_ignored() {
+        assert!(feed(&mut tracking_me(), &statfeed("Goal", me(), None)).is_empty(), "GoalScored covers goals");
+    }
+
+    #[test]
+    fn unknown_event_name_ignored() {
+        let mut t = tracking_me();
+        assert!(feed(&mut t, &statfeed("AerialGoal", me(), None)).is_empty());
+        assert!(feed(&mut t, &statfeed("AerialGoal", me(), None)).is_empty());
+    }
+
+    #[test]
+    fn statfeed_string_data() {
+        let mut t = RlTracker::default();
+        let us = serde_json::json!({ "Event": "UpdateState", "Data": serde_json::json!({ "Game": { "bHasTarget": true, "Target": me() } }).to_string() });
+        feed(&mut t, &us.to_string());
+        let sf = serde_json::json!({ "Event": "StatfeedEvent", "Data": serde_json::json!({ "EventName": "Save", "MainTarget": me() }).to_string() });
+        assert_eq!(feed(&mut t, &sf.to_string()).len(), 1);
+    }
+
+    #[test]
+    fn event_name_case_insensitive() {
+        assert_eq!(feed(&mut tracking_me(), &statfeed("epicsave", me(), None))[0].label, "Epic save");
+    }
+
+    #[test]
+    fn mismatch_reason_explains_silent_misses() {
+        let t = RlTracker::default();
+        assert_eq!(t.mismatch_reason(Some(&PlayerRef { name: "Me".into(), shortcut: 1, team: 0 })), Some("no player seen in UpdateState yet"));
+        let t = tracking_me();
+        let me_ref = PlayerRef { name: "Me".into(), shortcut: 1, team: 0 };
+        assert_eq!(t.mismatch_reason(Some(&me_ref)), None, "a match is no miss");
+        assert_eq!(t.mismatch_reason(Some(&PlayerRef { name: "Opp".into(), shortcut: 3, team: 1 })), None, "someone else");
+        assert_eq!(
+            t.mismatch_reason(Some(&PlayerRef { name: "Me".into(), shortcut: 0, team: -1 })),
+            Some("same name as you, but slot or team differ")
+        );
+    }
+
+    #[test]
+    fn bhastarget_false_keeps_previous_you() {
+        let mut t = tracking_me();
+        feed(&mut t, &update_state(None));
+        assert_eq!(feed(&mut t, &statfeed("Save", me(), None)).len(), 1);
     }
 
     #[test]

@@ -592,7 +592,8 @@ function RocketLeagueSection() {
 function AutoSaveSection({ value, onChange }: { value: AutoSave; onChange(next: AutoSave): void }) {
   const set = <K extends keyof AutoSave>(k: K, v: AutoSave[K]) => onChange({ ...value, [k]: v });
   const off = !value.enabled;
-  const check = (k: "cs2_kill" | "cs2_multikill" | "cs2_round_win" | "rl_goal" | "laugh" | "manual", label: ReactNode) => (
+  type Flag = "cs2_kill" | "cs2_multikill" | "cs2_round_win" | "rl_goal" | "rl_assist" | "rl_save" | "rl_epic_save" | "rl_demo" | "laugh" | "manual";
+  const check = (k: Flag, label: ReactNode) => (
     <label className="check">
       <input type="checkbox" checked={value[k]} disabled={off} onChange={(e) => set(k, e.target.checked)} />
       <span>{label}</span>
@@ -636,8 +637,14 @@ function AutoSaveSection({ value, onChange }: { value: AutoSave; onChange(next: 
           {check("cs2_round_win", "Round win")}
         </div>
       </Row>
-      <Row label="Rocket League" keywords="rl goal">
-        <div className="autosave-checks">{check("rl_goal", "Goal")}</div>
+      <Row label="Rocket League" hint="Only your own plays." keywords="rl goal assist save epic demo demolition">
+        <div className="autosave-checks">
+          {check("rl_goal", "Goal")}
+          {check("rl_assist", "Assist")}
+          {check("rl_save", "Save")}
+          {check("rl_epic_save", "Epic save")}
+          {check("rl_demo", "Demo")}
+        </div>
       </Row>
       <Row label="Other" keywords="laugh manual marker">
         <div className="autosave-checks">

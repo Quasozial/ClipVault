@@ -193,7 +193,9 @@ Settings -> Auto-save: turn on (multi-kill ≥ 3, round win, goal are pre-checke
 - [ ] Press the save hotkey right after an auto-save: the hotkey clip saves normally, no extra auto clip of the same moment follows.
 - [ ] Quit CS2 a few seconds after a 3K, before the round ends: the clip is saved right away.
 - [ ] Desktop capture with Laugh ticked: laughing saves nothing.
-- [ ] Rocket League goal with Goal ticked: one auto clip ~8 s after the goal.
+- [ ] Rocket League goal with Goal ticked: one auto clip ~8 s after **your** goal; an opponent's or team-mate's goal saves nothing (but still gets a Goal marker).
+- [ ] Rocket League with Assist, Save, Epic save and Demo ticked: each of your own plays makes one auto clip with a matching marker ("Assist", "Save", "Epic save", "Demo – <name>"); team-mates' and opponents' plays make none.
+- [ ] After a match, check the log (`%LOCALAPPDATA%\ClipVault\logs`) for "statfeed event … not handled" lines: they list the event names Rocket League sends that ClipVault ignores (confirms the spellings of Assist / EpicSave).
 
 ## 12. Share via clipboard
 

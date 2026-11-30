@@ -49,6 +49,10 @@ pub fn matches(t: Trigger, rules: &AutoSave) -> bool {
         Trigger::Cs2RoundWin => rules.cs2_round_win,
         Trigger::Cs2RoundEnd => false,
         Trigger::RlGoal => rules.rl_goal,
+        Trigger::RlAssist => rules.rl_assist,
+        Trigger::RlSave => rules.rl_save,
+        Trigger::RlEpicSave => rules.rl_epic_save,
+        Trigger::RlDemo => rules.rl_demo,
         Trigger::Laugh => rules.laugh,
         Trigger::Manual => rules.manual,
     }
@@ -179,6 +183,23 @@ mod tests {
     }
     fn req(from: i64, to: i64, label: &str) -> Option<SaveRequest> {
         Some(SaveRequest { from: at(from), to: at(to), label: label.into() })
+    }
+
+    #[test]
+    fn matches_rl_triggers() {
+        let none = AutoSave { enabled: true, ..Default::default() };
+        let cases = [
+            (Trigger::RlAssist, AutoSave { rl_assist: true, ..none.clone() }),
+            (Trigger::RlSave, AutoSave { rl_save: true, ..none.clone() }),
+            (Trigger::RlEpicSave, AutoSave { rl_epic_save: true, ..none.clone() }),
+            (Trigger::RlDemo, AutoSave { rl_demo: true, ..none.clone() }),
+        ];
+        for (t, on) in &cases {
+            assert!(matches(*t, on), "{t:?} with its flag");
+            assert!(!matches(*t, &none), "{t:?} without its flag");
+        }
+        assert!(!matches(Trigger::RlSave, &AutoSave { rl_epic_save: true, ..none.clone() }));
+        assert!(!matches(Trigger::RlEpicSave, &AutoSave { rl_save: true, ..none }));
     }
 
     #[test]
