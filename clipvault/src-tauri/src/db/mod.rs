@@ -46,7 +46,25 @@ DELETE FROM clips WHERE rowid IN (
 );
 CREATE UNIQUE INDEX idx_clips_native_path ON clips(path COLLATE NOCASE) WHERE source = 'native';
 ";
-const LATEST_VERSION: i64 = 6;
+/// v7: `markers.type` loses its CHECK list. The v1 list predates the stat
+/// markers (kill, round_win, assist, save, demo), so saving a clip whose
+/// buffer held one failed. `MarkerKind::parse` already validates on read.
+/// SQLite cannot alter a CHECK, so the table is rebuilt; nothing references
+/// `markers`, so foreign keys stay on.
+const SCHEMA_V7: &str = "
+CREATE TABLE markers_v7 (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    clip_id   TEXT NOT NULL REFERENCES clips(id) ON DELETE CASCADE,
+    t_seconds REAL NOT NULL,
+    type      TEXT NOT NULL,
+    label     TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO markers_v7 (id, clip_id, t_seconds, type, label) SELECT id, clip_id, t_seconds, type, label FROM markers;
+DROP TABLE markers;
+ALTER TABLE markers_v7 RENAME TO markers;
+CREATE INDEX idx_markers_clip ON markers(clip_id);
+";
+const LATEST_VERSION: i64 = 7;
 
 /// How long a statement waits for another connection's write lock (the
 /// Moments import uses its own connection) before failing with SQLITE_BUSY.
@@ -285,6 +303,12 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", 6)?;
         tx.commit()?;
     }
+    if version < 7 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(SCHEMA_V7)?;
+        tx.pragma_update(None, "user_version", 7)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -316,6 +340,58 @@ mod tests {
         let conn = open(&dir.path().join("lib.db")).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(v, LATEST_VERSION);
+    }
+
+    #[test]
+    fn v7_accepts_stat_markers_and_keeps_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            migrate_to(&mut conn, 6);
+            conn.execute_batch(
+                "INSERT INTO games (name) VALUES ('g');
+                 INSERT INTO clips (id, title, path, game_id, recorded_at, duration, fps, width, height, size,
+                                    source, created_at, updated_at)
+                 VALUES ('c', 't', 'p', 1, 'r', 1, 60, 1, 1, 1, 'native', 'x', 'x');
+                 INSERT INTO markers (clip_id, t_seconds, type, label) VALUES ('c', 2, 'goal', 'g');",
+            )
+            .unwrap();
+            assert!(conn.execute("INSERT INTO markers (clip_id, t_seconds, type) VALUES ('c', 1, 'save')", []).is_err());
+        }
+        let conn = open(&path).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, LATEST_VERSION);
+        for k in ["kill", "round_win", "assist", "save", "demo"] {
+            assert_eq!(clips::MarkerKind::parse(k).unwrap().as_str(), k);
+            conn.execute("INSERT INTO markers (clip_id, t_seconds, type) VALUES ('c', 1, ?1)", [k]).unwrap();
+        }
+        let kept: (f64, String, String) = conn
+            .query_row("SELECT t_seconds, type, label FROM markers WHERE type = 'goal'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(kept, (2.0, "goal".into(), "g".into()));
+        // markers still cascade with their clip
+        conn.execute("DELETE FROM clips WHERE id = 'c'", []).unwrap();
+        let n: i64 = conn.query_row("SELECT count(*) FROM markers", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// Runs the migrations from the current version up to `target` only.
+    fn migrate_to(conn: &mut Connection, target: i64) {
+        let steps = [SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7];
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        for (i, sql) in steps.iter().enumerate() {
+            let to = i as i64 + 2;
+            if to > v && to <= target {
+                conn.execute_batch(sql).unwrap();
+                conn.pragma_update(None, "user_version", to).unwrap();
+            }
+        }
     }
 
     fn game_names(conn: &Connection) -> Vec<String> {
