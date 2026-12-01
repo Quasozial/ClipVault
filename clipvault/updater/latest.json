@@ -1,11 +1,11 @@
 {
-    "version":  "0.4.0",
-    "notes":  "- Rocket League: your own assists, saves, epic saves and demos become markers and can trigger auto-save (Settings â†’ Auto-save â†’ Rocket League). The goal trigger now fires only on your own goals.\n- Redesigned settings with quick search.\n",
-    "pub_date":  "2026-11-30T18:56:25Z",
+    "version":  "0.4.1",
+    "notes":  "Fixes saving clips after a Rocket League stat event (save, assist, demo, ...) failing with a library error. A marker the library cannot store no longer stops a clip from being saved, and an unknown marker no longer stops the library from loading.",
+    "pub_date":  "2026-12-01T20:04:50Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3NjNi9sdDBIWHYwbUhOMUNjNm1XL21DdFhEaHdSeURGa1o2U1Vkakt1Q1VMT0F5bVJnZkZoWGxZU0xjenNicVUrU3dQcUpHWWhFMHNYdW53Z28xcmdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MDY0OTg1CWZpbGU6Q2xpcFZhdWx0XzAuNC4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjQuMApJVU9zR0I2V2RtMjUxc2hYakJLWWtpNWdCUGI5cWk3WDlvZjVOSHNZN0NvRjJKR0ptQmdpZUE1OFNISngzeWQzSTdCbzRpempWVmR0eU9QOEtlbHRDQT09Cg==",
-                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.4.0/ClipVault_0.4.0_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L21wNUFWRFk4ay9QbVpBZzlIQ1hsK1JTRWhtSWtKZS9RaHFjWjBucHcyaHlGQk9heGhheEIyNkdPQkUxSXpRc1RLUUU5a09UaitsbmRPTnNockJESVFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTU1NDkwCWZpbGU6Q2xpcFZhdWx0XzAuNC4xX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjQuMQp5RHZScFl0QldpRkNCQVppSFNRK3lZRDM2UU9vbytZM0JkMjdBKzlYN2g3S2N1aUNMTG5EZXY0c3VTZVM1Y0ZvUkhNTHhXaW03Ri9NZTZKbmk3L2lDZz09Cg==",
+                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.4.1/ClipVault_0.4.1_x64-setup.exe"
                                          }
                   }
 }
