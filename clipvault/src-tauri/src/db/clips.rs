@@ -21,6 +21,39 @@ pub enum MarkerKind {
 }
 
 impl MarkerKind {
+    /// Every kind. [`Self::index`] matches exhaustively, so a new variant
+    /// does not compile until it is added there, and the tests then check
+    /// that each kind in this list is stored and read back.
+    pub const ALL: [MarkerKind; 10] = [
+        MarkerKind::Saved,
+        MarkerKind::Goal,
+        MarkerKind::Laugh,
+        MarkerKind::Manual,
+        MarkerKind::Imported,
+        MarkerKind::Kill,
+        MarkerKind::RoundWin,
+        MarkerKind::Assist,
+        MarkerKind::Save,
+        MarkerKind::Demo,
+    ];
+
+    /// Position in [`Self::ALL`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    const fn index(self) -> usize {
+        match self {
+            MarkerKind::Saved => 0,
+            MarkerKind::Goal => 1,
+            MarkerKind::Laugh => 2,
+            MarkerKind::Manual => 3,
+            MarkerKind::Imported => 4,
+            MarkerKind::Kill => 5,
+            MarkerKind::RoundWin => 6,
+            MarkerKind::Assist => 7,
+            MarkerKind::Save => 8,
+            MarkerKind::Demo => 9,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             MarkerKind::Saved => "saved",
@@ -161,13 +194,29 @@ fn insert_rows(tx: &Connection, clip: &Clip) -> Result<()> {
             clip.starred,
         ],
     )?;
+    // A marker the library refuses must not cost the clip: a failed INSERT
+    // only undoes that statement, the transaction carries on.
     for m in &clip.markers {
-        tx.execute(
+        if let Err(e) = tx.execute(
             "INSERT INTO markers (clip_id, t_seconds, type, label) VALUES (?1, ?2, ?3, ?4)",
             params![clip.id, m.t_s, m.kind.as_str(), m.label],
-        )?;
+        ) {
+            tracing::warn!("clip {}: marker {} at {:.1}s not stored: {e}", clip.id, m.kind.as_str(), m.t_s);
+        }
     }
     Ok(())
+}
+
+/// A stored marker row, or `None` (logged) when its kind is unknown, e.g.
+/// written by a newer ClipVault. One odd row must not hide the library.
+fn marker_from_row(clip_id: &str, t_s: f64, kind: &str, label: String) -> Option<Marker> {
+    match MarkerKind::parse(kind) {
+        Ok(kind) => Some(Marker { t_s, kind, label }),
+        Err(e) => {
+            tracing::warn!("clip {clip_id}: skipping marker at {t_s:.1}s: {e}");
+            None
+        }
+    }
 }
 
 fn row_to_clip(r: &rusqlite::Row) -> rusqlite::Result<Clip> {
@@ -213,7 +262,7 @@ fn load_markers(conn: &Connection, clip_id: &str) -> Result<Vec<Marker>> {
     let mut out = Vec::new();
     for row in rows {
         let (t_s, kind, label) = row?;
-        out.push(Marker { t_s, kind: MarkerKind::parse(&kind)?, label });
+        out.extend(marker_from_row(clip_id, t_s, &kind, label));
     }
     Ok(out)
 }
@@ -264,7 +313,9 @@ fn load_markers_for<'a>(
         })?;
         for row in rows {
             let (clip_id, t_s, kind, label) = row?;
-            out.entry(clip_id).or_default().push(Marker { t_s, kind: MarkerKind::parse(&kind)?, label });
+            if let Some(m) = marker_from_row(&clip_id, t_s, &kind, label) {
+                out.entry(clip_id).or_default().push(m);
+            }
         }
     }
     Ok(out)
@@ -456,23 +507,50 @@ mod tests {
     use chrono::DateTime;
 
     #[test]
-    fn marker_kind_roundtrip_rl_kinds() {
-        for (k, s) in [(MarkerKind::Assist, "assist"), (MarkerKind::Save, "save"), (MarkerKind::Demo, "demo")] {
-            assert_eq!(k.as_str(), s);
-            assert_eq!(MarkerKind::parse(s).unwrap(), k);
-            assert_eq!(serde_json::to_string(&k).unwrap(), format!("\"{s}\""));
+    fn marker_kind_all_is_complete_and_round_trips() {
+        for (i, k) in MarkerKind::ALL.iter().enumerate() {
+            assert_eq!(k.index(), i, "ALL out of order at {k:?}");
+            assert_eq!(MarkerKind::parse(k.as_str()).unwrap(), *k);
+            assert_eq!(serde_json::to_string(k).unwrap(), format!("\"{}\"", k.as_str()), "serde and as_str agree");
         }
     }
 
     #[test]
-    fn marker_kind_roundtrip_new_kinds() {
-        for k in [MarkerKind::Kill, MarkerKind::RoundWin] {
-            assert_eq!(MarkerKind::parse(k.as_str()).unwrap(), k);
-            let json = serde_json::to_string(&k).unwrap();
-            assert_eq!(json, format!("\"{}\"", k.as_str()), "serde and as_str agree");
-        }
-        assert_eq!(MarkerKind::RoundWin.as_str(), "round_win");
-        assert_eq!(MarkerKind::Kill.as_str(), "kill");
+    fn every_marker_kind_is_stored_and_read_back() {
+        let conn = open_memory().unwrap();
+        let mut clip = sample("a", "native", None);
+        clip.markers = MarkerKind::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, k)| Marker { t_s: i as f64, kind: *k, label: k.as_str().into() })
+            .collect();
+        insert(&conn, &clip).unwrap();
+        assert_eq!(get(&conn, "a").unwrap().unwrap().markers, clip.markers);
+        assert_eq!(list(&conn, ClipFilter::default()).unwrap()[0].markers, clip.markers);
+    }
+
+    #[test]
+    fn refused_marker_does_not_lose_the_clip() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER no_demo BEFORE INSERT ON markers WHEN NEW.type = 'demo'
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+        let mut clip = sample("a", "native", None);
+        clip.markers.push(Marker { t_s: 5.0, kind: MarkerKind::Demo, label: "".into() });
+        replace_native(&conn, &clip).unwrap();
+        let kinds: Vec<_> = get(&conn, "a").unwrap().unwrap().markers.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, [MarkerKind::Laugh, MarkerKind::Goal]);
+    }
+
+    #[test]
+    fn unknown_marker_kind_is_skipped_on_read() {
+        let conn = open_memory().unwrap();
+        insert(&conn, &sample("a", "native", None)).unwrap();
+        conn.execute("INSERT INTO markers (clip_id, t_seconds, type) VALUES ('a', 1, 'from_the_future')", []).unwrap();
+        assert_eq!(get(&conn, "a").unwrap().unwrap().markers.len(), 2);
+        assert_eq!(list(&conn, ClipFilter::default()).unwrap()[0].markers.len(), 2);
     }
 
     fn sample(id: &str, source: &str, source_id: Option<&str>) -> Clip {
