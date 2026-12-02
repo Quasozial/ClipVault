@@ -1,11 +1,11 @@
 {
-    "version":  "0.5.0",
-    "notes":  "Exported clips now carry a small \u0027Clipped with ClipVault\u0027 banner in the bottom-right corner. Clips in your library are not changed.",
-    "pub_date":  "2026-12-02T12:59:18Z",
+    "version":  "0.5.1",
+    "notes":  "- Exported clips now show the new ClipVault logo next to the \u0027Clipped with ClipVault\u0027 banner.\n- New app icon and top bar logo.\n- Compress all clips at once, with progress, cancel and a summary.",
+    "pub_date":  "2026-12-02T19:11:59Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L21Wd0VuMWpFWHJFYU9GeVZWakFhK2RXbUh3d2dROHdVandzbnhTYXEveFFJK1FTM2MrK1c4VmE5YjNIeXk4eG82ZHJIbXh6RnVlYWpPWm5ZNGNMaFFnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjE2MzU4CWZpbGU6Q2xpcFZhdWx0XzAuNS4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuMAo2bnJ0c25WSi95RDZOdm91SjlLeXFLUWg3Q2pNQXNYQk1BYjBacDMydUJnUjZRaFhyeUxCbTBFNFZ4TWxPR1ZuSDUwSFhlTGtIQkNsRDZ1YmJILzdEQT09Cg==",
-                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.0/ClipVault_0.5.0_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L2dDb1EyYm93QjhCdUp6THJvTWpRY0JLSWl2TENwUFBNeStzeHJKaVcwY1JHS205dEk0SHV3QUg0Q2w5Y0hGUkV3VTZWSEwvb1M5NUxoam9WZHNjM2dJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjM4NzE5CWZpbGU6Q2xpcFZhdWx0XzAuNS4xX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuMQpxUFlvdytqcXRVM0o3d3hKZTJKS2EzZExEbFRRYUwwUWRBT2ZGNmFSRzVXK2VXT01ncFdUSlFCbHF3YlhGVGtqYjRPSm5DRnVYTFh3WCtGNlhsQ1lCdz09Cg==",
+                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.1/ClipVault_0.5.1_x64-setup.exe"
                                          }
                   }
 }
