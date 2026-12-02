@@ -12,12 +12,14 @@ import { useHealth, useRoute } from "./lib/stores";
 import "./styles.css";
 
 function Logo() {
-  // A vault door reduced to a ring and a bolt line: the app keeps clips safe.
+  // The app icon (app-icon.svg) reduced for 18 px: a safe dial whose amber arc
+  // is the stretch of the replay buffer you just saved.
   return (
     <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden>
-      <circle cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" strokeWidth="2" />
-      <path d="M10 2.5v4M10 13.5v4" stroke="currentColor" strokeWidth="2" />
-      <circle cx="10" cy="10" r="2.2" fill="var(--accent)" />
+      <circle cx="10" cy="10" r="8" fill="none" stroke="var(--faint)" strokeWidth="1.5" />
+      <path d="M3.07 6 A8 8 0 0 1 10 2" fill="none" stroke="var(--accent)" strokeWidth="2.2" strokeLinecap="round" />
+      <circle cx="10" cy="10" r="5" fill="currentColor" />
+      <path d="M8.9 7.8 L12.6 10 L8.9 12.2 Z" fill="var(--bg)" />
     </svg>
   );
 }
