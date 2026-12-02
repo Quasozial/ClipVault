@@ -448,6 +448,25 @@ pub fn uncompressed_ids(conn: &Connection) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// Clips compression would still work on (see [`uncompressed_ids`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub struct CompressSummary {
+    pub count: u32,
+    /// Of `count`, clips imported from SteelSeries Moments.
+    pub moments: u32,
+    pub bytes: u64,
+}
+
+pub fn uncompressed_summary(conn: &Connection) -> Result<CompressSummary> {
+    let (count, moments, bytes): (i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(source = 'moments'), 0), COALESCE(SUM(size), 0)
+         FROM clips WHERE compressed = 0 AND source IN ('native', 'moments')",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(CompressSummary { count: count as u32, moments: moments as u32, bytes: bytes as u64 })
+}
+
 /// Delete the clip row (markers cascade). Does not touch files on disk. An
 /// imported clip's source id is remembered so a later import skips it.
 pub fn delete(conn: &Connection, id: &str) -> Result<()> {
@@ -697,6 +716,25 @@ mod tests {
 
     /// Imported SteelSeries Moments clips are compressed like native ones;
     /// done clips are not queued again.
+    #[test]
+    fn uncompressed_summary_counts_moments() {
+        let conn = open_memory().unwrap();
+        let mut native = sample("n", "native", None);
+        native.path = r"E:\GameClips
+.mp4".into();
+        native.size = 100;
+        let mut moments = sample("m", "moments", Some("m1"));
+        moments.path = r"E:\Moments\m.mp4".into();
+        moments.size = 50;
+        let mut done = sample("d", "moments", Some("m2"));
+        done.path = r"E:\Moments\d.mp4".into();
+        for c in [&native, &moments, &done] {
+            insert(&conn, c).unwrap();
+        }
+        set_compressed(&conn, "d", 1, None).unwrap();
+        assert_eq!(uncompressed_summary(&conn).unwrap(), CompressSummary { count: 2, moments: 1, bytes: 150 });
+    }
+
     #[test]
     fn uncompressed_ids_include_imported_moments_clips() {
         let conn = open_memory().unwrap();

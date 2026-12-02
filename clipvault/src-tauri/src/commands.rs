@@ -469,6 +469,36 @@ pub fn compress_status(core: Core<'_>, id: String) -> Option<crate::compress::St
     core.compressor().stage(&id)
 }
 
+/// Queues every clip not compressed yet (native and imported Moments clips).
+#[tauri::command]
+pub async fn compress_all(core: Core<'_>) -> Result<crate::compress::Progress, String> {
+    let comp = core.compressor();
+    blocking(move || {
+        comp.enqueue_pending();
+        Ok(comp.progress())
+    })
+    .await
+}
+
+/// Progress of the current compression batch; `total` 0 when idle.
+#[tauri::command]
+pub fn compress_progress(core: Core<'_>) -> crate::compress::Progress {
+    core.compressor().progress()
+}
+
+/// Drops the clips still waiting for compression; the running one finishes.
+#[tauri::command]
+pub fn compress_cancel(core: Core<'_>) -> usize {
+    core.compressor().cancel_pending()
+}
+
+/// How many clips (and bytes) compression would still work on, and how many came from Moments.
+#[tauri::command]
+pub async fn compress_summary(core: Core<'_>) -> Result<crate::db::clips::CompressSummary, String> {
+    let db = core.db();
+    blocking(move || crate::db::clips::uncompressed_summary(&crate::locks::lock(&db))).await
+}
+
 #[tauri::command]
 pub async fn list_displays() -> Result<Vec<DisplayInfo>, String> {
     blocking(crate::capture::display::list_displays).await

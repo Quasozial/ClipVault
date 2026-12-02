@@ -58,6 +58,28 @@ struct Queue {
     order: VecDeque<String>,
     /// Every id waiting or running, so a clip is never queued twice.
     stage: HashMap<String, Stage>,
+    /// Clips queued since the queue was last empty, and how many of them are done.
+    batch_total: u32,
+    batch_done: u32,
+}
+
+impl Queue {
+    /// An empty, idle queue starts a new batch.
+    fn reset_if_idle(&mut self) {
+        if self.stage.is_empty() {
+            self.batch_total = 0;
+            self.batch_done = 0;
+        }
+    }
+}
+
+/// Progress of the current compression batch (`total` 0: idle).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Progress {
+    pub done: u32,
+    pub total: u32,
+    /// The clip being encoded or swapped in.
+    pub current: Option<String>,
 }
 
 struct Shared {
@@ -78,6 +100,20 @@ impl Shared {
         }
         if let Some(f) = locks::lock(&self.on_stage).clone() {
             f(id, stage);
+        }
+    }
+
+    /// The worker is done with a clip (compressed, skipped or failed).
+    fn finish(&self, id: &str) {
+        {
+            let mut q = locks::lock(&self.queue);
+            if q.stage.remove(id).is_some() {
+                q.batch_done += 1;
+            }
+            q.reset_if_idle();
+        }
+        if let Some(f) = locks::lock(&self.on_stage).clone() {
+            f(id, None);
         }
     }
 }
@@ -144,6 +180,35 @@ impl Compressor {
         locks::lock(&self.shared.queue).stage.get(id).copied()
     }
 
+    pub fn progress(&self) -> Progress {
+        let q = locks::lock(&self.shared.queue);
+        let current = q.stage.iter().find(|(_, s)| **s != Stage::Queued).map(|(id, _)| id.clone());
+        Progress { done: q.batch_done, total: q.batch_total, current }
+    }
+
+    /// Drops every waiting clip; the one being encoded finishes. Returns how many were dropped.
+    pub fn cancel_pending(&self) -> usize {
+        let dropped: Vec<String> = {
+            let mut q = locks::lock(&self.shared.queue);
+            let dropped: Vec<String> = q.order.drain(..).collect();
+            for id in &dropped {
+                q.stage.remove(id);
+            }
+            q.batch_total = q.batch_total.saturating_sub(dropped.len() as u32);
+            q.reset_if_idle();
+            dropped
+        };
+        if !dropped.is_empty() {
+            tracing::info!("[compress] {} queued clip(s) cancelled", dropped.len());
+        }
+        if let Some(f) = locks::lock(&self.shared.on_stage).clone() {
+            for id in &dropped {
+                f(id, None);
+            }
+        }
+        dropped.len()
+    }
+
     pub fn set_on_update(&self, f: OnUpdate) {
         *locks::lock(&self.on_update) = Some(f);
     }
@@ -172,6 +237,7 @@ impl Compressor {
                 None => {}
             }
             q.stage.insert(id.to_string(), Stage::Queued);
+            q.batch_total += 1;
             if front {
                 q.order.push_front(id.to_string());
             } else {
@@ -251,7 +317,7 @@ impl Compressor {
                 if let (Some(clip), Some(f)) = (clip, locks::lock(&on_update).clone()) {
                     f(&clip);
                 }
-                shared.set_stage(&id, None);
+                shared.finish(&id);
             }
         });
         if let Err(e) = spawned {
@@ -458,6 +524,52 @@ pub fn compress_clip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn comp() -> Arc<Compressor> {
+        Compressor::new(None, Arc::new(Mutex::new(crate::db::open_memory().unwrap())))
+    }
+
+    #[test]
+    fn progress_counts_batch_and_resets() {
+        let c = comp();
+        c.enqueue("a");
+        c.enqueue("b");
+        assert_eq!((c.progress().done, c.progress().total), (0, 2));
+        c.shared.set_stage("a", Some(Stage::Encoding));
+        assert_eq!(c.progress().current.as_deref(), Some("a"));
+        locks::lock(&c.shared.queue).order.retain(|x| x != "a");
+        c.shared.finish("a");
+        assert_eq!((c.progress().done, c.progress().total), (1, 2));
+        locks::lock(&c.shared.queue).order.retain(|x| x != "b");
+        c.shared.finish("b");
+        let p = c.progress();
+        assert_eq!((p.done, p.total, p.current), (0, 0, None));
+    }
+
+    #[test]
+    fn push_existing_does_not_double_count() {
+        let c = comp();
+        c.enqueue("a");
+        c.enqueue("a");
+        c.enqueue_next("a");
+        assert_eq!(c.progress().total, 1);
+    }
+
+    #[test]
+    fn cancel_pending_drops_waiting_keeps_running() {
+        let c = comp();
+        for id in ["a", "b", "c"] {
+            c.enqueue(id);
+        }
+        // "a" is picked up by the worker.
+        locks::lock(&c.shared.queue).order.retain(|x| x != "a");
+        c.shared.set_stage("a", Some(Stage::Encoding));
+        assert_eq!(c.cancel_pending(), 2);
+        assert_eq!((c.stage("b"), c.stage("a")), (None, Some(Stage::Encoding)));
+        assert_eq!((c.progress().done, c.progress().total), (0, 1));
+        c.shared.finish("a");
+        assert_eq!(c.progress().total, 0);
+    }
 
     #[test]
     fn nvidia_av1_preferred_else_cpu() {

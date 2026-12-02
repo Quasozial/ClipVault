@@ -326,8 +326,12 @@ pub fn run() {
                     let _ = h.emit("clip-updated", clip);
                 }));
                 let h = handle.clone();
+                let comp = Arc::downgrade(&core.compressor());
                 core.compressor().set_on_stage(Arc::new(move |id, stage| {
                     let _ = h.emit("compress-status", serde_json::json!({ "id": id, "stage": stage }));
+                    if let Some(c) = comp.upgrade() {
+                        let _ = h.emit("compress-progress", c.progress());
+                    }
                 }));
             }
             commands::refresh_asset_scope(&handle, &core);
@@ -397,6 +401,10 @@ pub fn run() {
             commands::open_logs_folder,
             commands::compress_clip,
             commands::compress_status,
+            commands::compress_all,
+            commands::compress_progress,
+            commands::compress_cancel,
+            commands::compress_summary,
             commands::storage_info,
             commands::pick_folder,
             commands::move_clips_preview,
