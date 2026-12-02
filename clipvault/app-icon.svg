@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 100 100">
+  <!-- ClipVault mark, "Dial / Range": a safe dial whose ticks are the replay
+       timeline; the amber arc is the stretch you just saved.
+       Source for `npx tauri icon app-icon.svg`. -->
+  <rect width="100" height="100" rx="22" fill="#14171b"/>
+  <circle cx="50" cy="50" r="37" fill="none" stroke="#4a515b" stroke-width="4"
+          stroke-dasharray="1 2.8747" stroke-dashoffset="0.5" transform="rotate(-90 50 50)"/>
+  <circle cx="50" cy="50" r="35.5" fill="none" stroke="#8a929e" stroke-width="8"
+          stroke-dasharray="1.8 16.788" stroke-dashoffset="0.9" transform="rotate(-90 50 50)"/>
+  <path d="M18.82 32 A36 36 0 0 1 50 14" fill="none" stroke="#f0a73a" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="50" cy="50" r="24" fill="#e8eaed"/>
+  <path d="M44.5 39.5 L62.5 50 L44.5 60.5 Z" fill="#14171b" stroke="#14171b" stroke-width="3" stroke-linejoin="round"/>
+</svg>
