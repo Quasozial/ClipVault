@@ -2922,3 +2922,44 @@ select.chip-more {
 .copy-status.copy-error {
   color: var(--rec);
 }
+
+/* Compression: Moments warning + batch progress */
+.warn-text {
+  color: var(--accent);
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  padding: 8px 10px;
+  border-radius: var(--r-s);
+}
+.compress-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.compress-progress progress {
+  flex: 1;
+  min-width: 80px;
+  height: 6px;
+  appearance: none;
+  border: 0;
+  border-radius: 3px;
+  background: var(--raise);
+  overflow: hidden;
+}
+.compress-progress progress::-webkit-progress-bar {
+  background: var(--raise);
+}
+.compress-progress progress::-webkit-progress-value {
+  background: var(--accent);
+  transition: width 0.3s var(--ease);
+}
+.compress-progress.compact {
+  margin-left: auto;
+  flex: 0 1 260px;
+}
+.compress-progress-label {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}

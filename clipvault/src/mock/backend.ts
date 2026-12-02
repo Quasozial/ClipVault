@@ -150,6 +150,57 @@ export function createMockBackend(): Backend {
   const empty = new URLSearchParams(window.location.search).get("mock") === "empty";
   let clips = empty ? [] : makeClips(40);
   const compressing = new Map<string, "queued" | "encoding" | "swapping">();
+  // Mock compressor: one clip at a time, ~1.5 s each.
+  const compressQueue: string[] = [];
+  let compressBatch = { done: 0, total: 0 };
+  let compressRunning = false;
+  const compressProgress = () => ({
+    ...compressBatch,
+    current: [...compressing].find(([, s]) => s !== "queued")?.[0] ?? null,
+  });
+  const setCompressStage = (id: string, stage: "queued" | "encoding" | "swapping" | null) => {
+    if (stage) compressing.set(id, stage);
+    else compressing.delete(id);
+    emit("compress-status", { id, stage });
+    emit("compress-progress", compressProgress());
+  };
+  const pumpCompress = () => {
+    if (compressRunning) return;
+    const id = compressQueue.shift();
+    if (!id) return;
+    compressRunning = true;
+    setCompressStage(id, "encoding");
+    setTimeout(() => setCompressStage(id, "swapping"), 1000);
+    setTimeout(() => {
+      const c = clips.find((x) => x.id === id);
+      if (c) {
+        c.original_size = c.size;
+        c.size = Math.round(c.size / 3);
+        c.compressed = true;
+        emit("clip-updated", c);
+      }
+      compressBatch.done += 1;
+      compressing.delete(id);
+      if (compressing.size === 0) compressBatch = { done: 0, total: 0 };
+      setCompressStage(id, null);
+      compressRunning = false;
+      pumpCompress();
+    }, 1500);
+  };
+  const enqueueCompress = (id: string, front: boolean) => {
+    if (compressing.has(id)) {
+      if (front && compressing.get(id) === "queued") {
+        compressQueue.splice(compressQueue.indexOf(id), 1);
+        compressQueue.unshift(id);
+      }
+      return;
+    }
+    compressBatch.total += 1;
+    if (front) compressQueue.unshift(id);
+    else compressQueue.push(id);
+    setCompressStage(id, "queued");
+    pumpCompress();
+  };
   let nextClip = 100;
   let games: Game[] = [
     { id: 1, name: "Rocket League", exe_names: ["RocketLeague.exe"], path: "C:\\Program Files\\Epic Games\\rocketleague\\Binaries\\Win64\\RocketLeague.exe", enabled: true },
@@ -445,28 +496,28 @@ export function createMockBackend(): Backend {
     open_hevc_store_page: () => null,
     open_logs_folder: () => null,
     compress_clip: ({ id }) => {
-      if (compressing.has(id)) return null;
-      compressing.set(id, "queued");
-      emit("compress-status", { id, stage: "queued" });
-      setTimeout(() => {
-        compressing.set(id, "encoding");
-        emit("compress-status", { id, stage: "encoding" });
-      }, 500);
-      setTimeout(() => {
-        compressing.set(id, "swapping");
-        emit("compress-status", { id, stage: "swapping" });
-      }, 2500);
-      setTimeout(() => {
-        compressing.delete(id);
-        const c = clips.find((x) => x.id === id);
-        if (c) {
-          c.size = Math.round(c.size / 3);
-          c.compressed = true;
-          emit("clip-updated", c);
-        }
-        emit("compress-status", { id, stage: null });
-      }, 4000);
+      enqueueCompress(id as string, true);
       return null;
+    },
+    compress_all: () => {
+      clips.filter((c) => !c.compressed && (c.source === "native" || c.source === "moments")).forEach((c) => enqueueCompress(c.id, false));
+      return compressProgress();
+    },
+    compress_progress: () => compressProgress(),
+    compress_cancel: () => {
+      const dropped = compressQueue.splice(0);
+      dropped.forEach((id) => {
+        compressing.delete(id);
+        emit("compress-status", { id, stage: null });
+      });
+      compressBatch.total -= dropped.length;
+      if (compressing.size === 0) compressBatch = { done: 0, total: 0 };
+      emit("compress-progress", compressProgress());
+      return dropped.length;
+    },
+    compress_summary: () => {
+      const todo = clips.filter((c) => !c.compressed && (c.source === "native" || c.source === "moments"));
+      return { count: todo.length, moments: todo.filter((c) => c.source === "moments").length, bytes: todo.reduce((n, c) => n + c.size, 0) };
     },
     compress_status: ({ id }) => compressing.get(id) ?? null,
     list_displays: (): DisplayInfo[] => [

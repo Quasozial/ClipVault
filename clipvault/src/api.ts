@@ -292,6 +292,22 @@ export interface StorageInfo {
 /** Where a clip is in background compression. */
 export type CompressStage = "queued" | "encoding" | "swapping";
 
+/** Current compression batch: clips queued since the queue was last empty. `total` 0: idle. */
+export interface CompressProgress {
+  done: number;
+  total: number;
+  /** Clip being encoded (or swapped in). */
+  current: string | null;
+}
+
+/** Clips compression would still work on. */
+export interface CompressSummary {
+  count: number;
+  /** Of `count`, clips imported from SteelSeries Moments. */
+  moments: number;
+  bytes: number;
+}
+
 export interface EventMap {
   "health-changed": Health;
   "clip-saved": Clip;
@@ -299,6 +315,8 @@ export interface EventMap {
   "clip-updated": Clip;
   /** A clip's compression stage changed (`null`: finished or given up). */
   "compress-status": { id: string; stage: CompressStage | null };
+  /** Batch progress changed (any stage change). */
+  "compress-progress": CompressProgress;
   "mic-level": { dbfs: number };
   "import-progress": ImportProgress;
   /** A clip move started, moved a file or ended. */
@@ -398,6 +416,12 @@ export const api = {
   compressClip: (id: string) => call<null>("compress_clip", { id }),
   /** `null`: the clip is not waiting for or in compression. */
   compressStatus: (id: string) => call<CompressStage | null>("compress_status", { id }),
+  /** Queues every uncompressed native / Moments clip. */
+  compressAll: () => call<CompressProgress>("compress_all"),
+  compressProgress: () => call<CompressProgress>("compress_progress"),
+  /** Drops waiting clips; the running one finishes. Returns how many were dropped. */
+  compressCancel: () => call<number>("compress_cancel"),
+  compressSummary: () => call<CompressSummary>("compress_summary"),
 
   // games
   listGames: () => call<Game[]>("list_games"),

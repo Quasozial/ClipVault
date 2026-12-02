@@ -4,6 +4,7 @@ import {
   isMock,
   on,
   type AudioDevice,
+  type CompressSummary,
   type DisplayInfo,
   type Encoder,
   type EncoderList,
@@ -22,6 +23,7 @@ import { HotkeyRecorder } from "../components/HotkeyRecorder";
 import { MicMeter } from "../components/MicMeter";
 import { MoveClipsDialog, MoveStatusPanel } from "../components/MoveClipsDialog";
 import { ConfirmDialog, Toggle } from "../components/ui";
+import { CompressProgressBar, MOMENTS_WARNING, useCompressProgress } from "../components/CompressProgress";
 import {
   bitrateFor,
   clipSizeEstimate,
@@ -206,6 +208,99 @@ function Row(props: { label: string; hint?: string; children: ReactNode; htmlFor
 
 function displayLabel(d: DisplayInfo, i: number) {
   return `Display ${i + 1}${d.primary ? " (primary)" : ""}, ${d.width}×${d.height} at ${d.refresh_hz} Hz${d.hdr ? ", HDR" : ""}`;
+}
+
+// ----- compression -----
+
+function CompressRows(props: { value: boolean; onChange(v: boolean): void }) {
+  const [summary, setSummary] = useState<CompressSummary | null>(null);
+  // "toggle": turning auto-compress on; "all": the Compress-all button.
+  const [confirm, setConfirm] = useState<"toggle" | "all" | null>(null);
+  const [starting, setStarting] = useState(false);
+  const progress = useCompressProgress();
+  const running = progress.total > 0;
+
+  const load = useCallback(() => {
+    api.compressSummary().then(setSummary, (e) => reportError("Could not count uncompressed clips", e));
+  }, []);
+  useEffect(load, [load]);
+  // Counts change as clips finish, get saved or are imported.
+  useEffect(() => {
+    const offs = [on("clip-updated", () => load()), on("clip-saved", () => load()), on("clips-moved", () => load())];
+    return () => offs.forEach((off) => off());
+  }, [load]);
+
+  const toggle = (v: boolean) => {
+    if (v && summary && summary.moments > 0) setConfirm("toggle");
+    else props.onChange(v);
+  };
+  const startAll = async () => {
+    setStarting(true);
+    try {
+      const p = await api.compressAll();
+      toast.info(`Compressing ${p.total} ${p.total === 1 ? "clip" : "clips"} in the background`);
+    } catch (e) {
+      reportError("Could not start compression", e);
+    } finally {
+      setStarting(false);
+      setConfirm(null);
+    }
+  };
+
+  const count = summary?.count ?? 0;
+  const allHint = !summary
+    ? "Counting clips…"
+    : count === 0
+      ? "All clips are compressed."
+      : `${count} ${count === 1 ? "clip" : "clips"} (${formatBytes(summary.bytes)}) not compressed yet. One at a time, paused while a game is recording.`;
+  return (
+    <>
+      <Row
+        label="Compress saved clips"
+        keywords="av1 shrink size re-encode"
+        hint="Re-encodes clips to AV1 in the background, usually a third of the size or less. Waits while a game is recording."
+      >
+        <Toggle checked={props.value} onChange={toggle} label={props.value ? "On" : "Off"} />
+      </Row>
+      <Row label="Compress all clips now" keywords="av1 shrink size re-encode batch library moments" hint={allHint}>
+        {running ? (
+          <CompressProgressBar />
+        ) : (
+          <button type="button" className="btn" disabled={!summary || count === 0 || starting} onClick={() => setConfirm("all")}>
+            {starting ? "Starting…" : "Compress all"}
+          </button>
+        )}
+      </Row>
+      <ConfirmDialog
+        open={confirm !== null}
+        title={confirm === "toggle" ? "Compress clips automatically?" : `Compress ${count} ${count === 1 ? "clip" : "clips"}?`}
+        confirmLabel={confirm === "toggle" ? "Turn on" : "Compress all"}
+        busy={starting}
+        onConfirm={() => {
+          if (confirm === "toggle") {
+            props.onChange(true);
+            setConfirm(null);
+          } else void startAll();
+        }}
+        onCancel={() => setConfirm(null)}
+      >
+        {confirm === "toggle" && (
+          <p>Once saved, every clip not compressed yet is queued, including clips imported from SteelSeries Moments.</p>
+        )}
+        {confirm === "all" && summary && (
+          <p>
+            {formatBytes(summary.bytes)} of clips are re-encoded to AV1 one at a time in the background. You can keep using ClipVault and stop it any time; a
+            game starting pauses it.
+          </p>
+        )}
+        {summary && summary.moments > 0 && (
+          <p className="warn-text">
+            {summary.moments} {summary.moments === 1 ? "clip was" : "clips were"} imported from SteelSeries Moments. {MOMENTS_WARNING}
+          </p>
+        )}
+      </ConfirmDialog>
+    </>
+  );
 }
 
 // ----- clips & storage -----
@@ -1189,13 +1284,7 @@ export function Settings({ section }: { section?: string }) {
             <Row label="Desktop capture" keywords="tray record desktop" hint="Record the desktop when no game is running. Also on the hotkey and the tray menu.">
               <Toggle checked={draft.desktop_capture} onChange={(v) => set("desktop_capture", v)} label={draft.desktop_capture ? "On" : "Off"} />
             </Row>
-            <Row
-              label="Compress saved clips"
-              keywords="av1 shrink size re-encode"
-              hint="Re-encodes clips to AV1 in the background, usually a third of the size or less. Waits while a game is recording."
-            >
-              <Toggle checked={draft.compress_clips} onChange={(v) => set("compress_clips", v)} label={draft.compress_clips ? "On" : "Off"} />
-            </Row>
+            <CompressRows value={draft.compress_clips} onChange={(v) => set("compress_clips", v)} />
             <Row label="Buffer folder" keywords="replay buffer temp drive path" hint="Rolling recording before a save, kept in a ClipVault-buffer subfolder. A fast drive helps." htmlFor="bdir">
               <input id="bdir" className="path-input" value={draft.buffer_dir} onChange={(e) => set("buffer_dir", e.target.value)} spellCheck={false} />
             </Row>

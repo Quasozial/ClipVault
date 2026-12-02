@@ -3,6 +3,7 @@ import { api, on, type Clip } from "../api";
 import { BulkBar } from "../components/BulkBar";
 import { BulkExportDialog } from "../components/BulkExportDialog";
 import { ClipCard } from "../components/ClipCard";
+import { CompressProgressBar, MOMENTS_WARNING } from "../components/CompressProgress";
 import { ContextMenu, type MenuItem } from "../components/ContextMenu";
 import { FilterBar } from "../components/FilterBar";
 import { ConfirmDialog } from "../components/ui";
@@ -31,6 +32,12 @@ const INFO_H = 60; // title + meta under the 16:9 thumbnail (keep in sync with .
 const HEADING_H = 44; // keep in sync with .group-heading
 const PAD = 24;
 const BANNER_KEY = "clipvault.importBannerDismissed";
+
+function momentsLine(clips: Clip[]): string {
+  const m = clips.filter((c) => c.source === "moments").length;
+  if (m === clips.length) return m === 1 ? "This clip was imported from SteelSeries Moments." : "These clips were imported from SteelSeries Moments.";
+  return `${m} of these ${clips.length} clips ${m === 1 ? "was" : "were"} imported from SteelSeries Moments.`;
+}
 
 const SORTS: [LibrarySort, string][] = [
   ["newest", "Newest first"],
@@ -301,12 +308,19 @@ export function Library() {
       (e) => reportError("Could not add the tags", e),
     );
 
-  const compressMany = async (ids: string[]) => {
+  // Moments clips get a warning first: compression replaces the files Moments uses.
+  const [confirmCompress, setConfirmCompress] = useState<Clip[] | null>(null);
+  const compressMany = (ids: string[]) => {
     const todo = clipsOf(ids).filter((c) => !c.compressed);
     if (todo.length === 0) {
       toast.info("Nothing to compress: these clips are already compressed.");
       return;
     }
+    if (todo.some((c) => c.source === "moments")) setConfirmCompress(todo);
+    else void queueCompress(todo);
+  };
+
+  const queueCompress = async (todo: Clip[]) => {
     const r = await runBulk(
       todo.map((c) => c.id),
       (id) => api.compressClip(id),
@@ -347,7 +361,7 @@ export function Library() {
           ]),
       { label: anyUnstarred ? "Star" : "Unstar", onClick: () => void starMany(m.ids, anyUnstarred) },
       ...(many ? [] : [{ label: "Rename…", onClick: () => setRenaming({ clip: m.clip, title: m.clip.title }) }]),
-      { label: "Compress", onClick: () => void compressMany(m.ids) },
+      { label: "Compress", onClick: () => compressMany(m.ids) },
       { label: many ? `Delete ${m.ids.length} clips…` : "Delete…", danger: true, onClick: () => setConfirmDelete(m.ids) },
     ];
   };
@@ -550,6 +564,7 @@ export function Library() {
             </span>
           )}
         </span>
+        <CompressProgressBar compact />
       </div>
       {selected.size > 0 ? (
         <BulkBar
@@ -558,7 +573,7 @@ export function Library() {
           busy={busy}
           onStar={(s) => void starMany([...selected], s)}
           onAddTags={(t) => void tagMany([...selected], t)}
-          onCompress={() => void compressMany([...selected])}
+          onCompress={() => compressMany([...selected])}
           onExport={() => setExporting(clipsOf([...selected]))}
           onDelete={() => setConfirmDelete([...selected])}
           onCancel={() => setSelected(new Set())}
@@ -644,6 +659,19 @@ export function Library() {
           {confirmDelete && confirmDelete.length > 1 ? `${confirmDelete.length} clips` : "The clip"} ({formatBytes(deleteSize)}) will be moved to the Recycle
           Bin. You can restore {confirmDelete && confirmDelete.length > 1 ? "them" : "it"} from there.
         </p>
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={confirmCompress !== null}
+        title={confirmCompress && confirmCompress.length > 1 ? `Compress ${confirmCompress.length} clips?` : "Compress this clip?"}
+        confirmLabel="Compress"
+        onConfirm={() => {
+          if (confirmCompress) void queueCompress(confirmCompress);
+          setConfirmCompress(null);
+        }}
+        onCancel={() => setConfirmCompress(null)}
+      >
+        <p>{confirmCompress && momentsLine(confirmCompress)}</p>
+        <p className="warn-text">{MOMENTS_WARNING}</p>
       </ConfirmDialog>
       <ConfirmDialog
         open={renaming !== null}
