@@ -162,11 +162,11 @@ fn watermark_logo() -> Option<PathBuf> {
             return None;
         }
         let fresh = std::fs::read(&path).map(|b| b == WATERMARK_LOGO).unwrap_or(false);
-        if !fresh {
-            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, WATERMARK_LOGO)) {
-                tracing::warn!("[export] writing the banner logo failed: {e}");
-                return None;
-            }
+        if !fresh
+            && let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, WATERMARK_LOGO))
+        {
+            tracing::warn!("[export] writing the banner logo failed: {e}");
+            return None;
         }
         Some(path)
     })
