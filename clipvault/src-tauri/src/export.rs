@@ -147,17 +147,81 @@ fn watermark_font() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// `drawtext` filter for the banner: bottom-right, small, on a translucent box,
-/// sized from the output height `h`.
-pub fn watermark_filter(h: u32, font: &Path) -> String {
+/// The app icon (Dial mark), shown beside the banner text.
+const WATERMARK_LOGO: &[u8] = include_bytes!("../icons/128x128.png");
+
+/// The logo written to a temp file once per run, for ffmpeg's `movie` filter.
+/// `None` (text-only banner) when it cannot be written or the path cannot be
+/// quoted in a filter argument.
+fn watermark_logo() -> Option<PathBuf> {
+    static LOGO: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        let dir = std::env::temp_dir().join("ClipVault");
+        let path = dir.join("export-logo.png");
+        if path.to_string_lossy().contains('\'') {
+            return None;
+        }
+        let fresh = std::fs::read(&path).map(|b| b == WATERMARK_LOGO).unwrap_or(false);
+        if !fresh {
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, WATERMARK_LOGO)) {
+                tracing::warn!("[export] writing the banner logo failed: {e}");
+                return None;
+            }
+        }
+        Some(path)
+    })
+    .clone()
+}
+
+/// A path as a quoted ffmpeg filter argument: forward slashes, drive colon escaped.
+fn filter_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/").replace(':', "\\:").replace('\'', "")
+}
+
+/// What to burn into an export: the font for the text, and the logo if available.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Watermark {
+    pub font: PathBuf,
+    pub logo: Option<PathBuf>,
+}
+
+impl Watermark {
+    /// `None` = no banner at all (never fail an export over it).
+    fn find() -> Option<Self> {
+        Some(Watermark { font: watermark_font()?, logo: watermark_logo() })
+    }
+}
+
+/// Video filter for the banner: bottom-right, small, sized from the output
+/// height `h`. With a logo: the logo in the corner and the text on a
+/// translucent box to its left, both vertically centred on each other.
+pub fn watermark_filter(h: u32, wm: &Watermark) -> String {
     let h = h.max(144);
     let (size, pad, margin) = (h / 42, (h / 120).max(2), h / 36);
-    // Filter-arg escaping: forward slashes, and the drive colon escaped inside quotes.
-    let font = font.to_string_lossy().replace('\\', "/").replace(':', "\\:").replace('\'', "");
-    format!(
-        "drawtext=fontfile='{font}':text='{WATERMARK_TEXT}':fontsize={size}:fontcolor=white@0.9:\
-         box=1:boxcolor=black@0.45:boxborderw={pad}:x=w-tw-{margin}:y=h-th-{margin}"
-    )
+    let font = filter_path(&wm.font);
+    let text = |x: String, y: String| {
+        format!(
+            "drawtext=fontfile='{font}':text='{WATERMARK_TEXT}':fontsize={size}:fontcolor=white@0.9:\
+             box=1:boxcolor=black@0.45:boxborderw={pad}:x={x}:y={y}"
+        )
+    };
+    match &wm.logo {
+        None => text(format!("w-tw-{margin}"), format!("h-th-{margin}")),
+        Some(logo) => {
+            let logo_px = size + 2 * pad + 2; // a touch taller than the text box
+            let gap = (h / 135).max(2);
+            let text_x = format!("w-tw-{}", margin + logo_px + gap + pad);
+            let text_y = format!("h-{}-th/2", margin + logo_px / 2);
+            format!(
+                // out_range=tv: without it a scaled main input negotiates full
+                // range through the overlay and the export comes out yuvj420p.
+                "{}[cvwm];movie='{}',scale={logo_px}:{logo_px}:flags=lanczos:out_range=tv[cvlogo];\
+                 [cvwm][cvlogo]overlay=W-w-{margin}:H-h-{margin}",
+                text(text_x, text_y),
+                filter_path(logo)
+            )
+        }
+    }
 }
 
 /// FFmpeg arguments (without the binary) for one export attempt into `out`.
@@ -171,7 +235,7 @@ pub fn export_args(
     opts: &ExportOptions,
     enc: Encoder,
     video_kbps: Option<u32>,
-    watermark_font: Option<&Path>,
+    watermark: Option<&Watermark>,
 ) -> Vec<OsString> {
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |v: &[&str]| a.extend(v.iter().map(OsString::from));
@@ -185,8 +249,8 @@ pub fn export_args(
     if let Some(h) = scale_h {
         vf.push(format!("scale=-2:{h}:flags=lanczos"));
     }
-    if let Some(font) = watermark_font {
-        vf.push(watermark_filter(scale_h.unwrap_or(src_height), font));
+    if let Some(wm) = watermark {
+        vf.push(watermark_filter(scale_h.unwrap_or(src_height), wm));
     }
     if !vf.is_empty() {
         push(&["-vf", &vf.join(",")]);
@@ -225,7 +289,7 @@ pub fn export_clip(ffmpeg: &Path, clip: &Clip, capture_dir: &Path, enc: Encoder,
     }
     let duration = t_out - t_in;
     let has_audio = !opts.tracks.is_empty();
-    let font = watermark_font();
+    let watermark = Watermark::find();
 
     let dir = capture_dir.join("Exports");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -239,7 +303,7 @@ pub fn export_clip(ffmpeg: &Path, clip: &Clip, capture_dir: &Path, enc: Encoder,
                 Some(mb) => Some(video_kbps_for_cap(mb, duration, audio_kbps(has_audio, Some(mb)), scale)?),
                 None => None,
             };
-            let args = export_args(&clip.path, &tmp, t_in, t_out, clip.height, opts, enc, vk, font.as_deref());
+            let args = export_args(&clip.path, &tmp, t_in, t_out, clip.height, opts, enc, vk, watermark.as_ref());
             crate::library::run_ffmpeg(ffmpeg, &args, crate::library::export_timeout(duration))?;
             let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
             match opts.max_mb {
@@ -310,11 +374,14 @@ mod tests {
             &opts(Some(10.0), Some(720), vec![ExportTrack { index: 0, volume: 1.0 }]),
             Encoder::H264Nvenc,
             Some(2357),
-            Some(Path::new(r"C:\Windows\Fonts\segoeuib.ttf")),
+            Some(&Watermark { font: r"C:\Windows\Fonts\segoeuib.ttf".into(), logo: Some(r"C:\Temp\ClipVault\export-logo.png".into()) }),
         ));
         assert!(a.contains("-ss 2.000 -to 32.000 -i in.mp4"), "{a}");
         assert!(a.contains("-map 0:v:0 -vf scale=-2:720:flags=lanczos,drawtext="), "{a}");
         assert!(a.contains("fontfile='C\\:/Windows/Fonts/segoeuib.ttf':text='Clipped with ClipVault':fontsize=17"), "{a}");
+        // 720p: size 17, pad 6, margin 20, logo 31 px, gap 5
+        assert!(a.contains(":x=w-tw-62:y=h-35-th/2[cvwm];movie='C\\:/Temp/ClipVault/export-logo.png',scale=31:31:flags=lanczos:out_range=tv[cvlogo]"), "{a}");
+        assert!(a.contains("[cvwm][cvlogo]overlay=W-w-20:H-h-20 -filter_complex"), "{a}");
         assert!(a.contains("-map [aout] -c:a aac -b:a 96k -ac 2"), "{a}");
         assert!(a.contains("-c:v h264_nvenc -preset p6 -rc vbr -multipass fullres -b:v 2357k -maxrate 2357k -bufsize 4714k"), "{a}");
         assert!(a.ends_with("-movflags +faststart -f mp4 out.tmp"), "{a}");
