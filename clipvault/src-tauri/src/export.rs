@@ -135,6 +135,31 @@ pub(crate) fn video_rc(enc: Encoder, video_kbps: Option<u32>) -> Vec<String> {
     a
 }
 
+/// Text of the small banner burned into exports (only exports, never the library clip).
+const WATERMARK_TEXT: &str = "Clipped with ClipVault";
+
+/// First Windows font found for the banner; `None` = no banner (never fail an export over it).
+fn watermark_font() -> Option<PathBuf> {
+    let dir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts");
+    ["segoeuisb.ttf", "segoeuib.ttf", "segoeui.ttf", "arialbd.ttf", "arial.ttf"]
+        .iter()
+        .map(|f| dir.join(f))
+        .find(|p| p.is_file())
+}
+
+/// `drawtext` filter for the banner: bottom-right, small, on a translucent box,
+/// sized from the output height `h`.
+pub fn watermark_filter(h: u32, font: &Path) -> String {
+    let h = h.max(144);
+    let (size, pad, margin) = (h / 42, (h / 120).max(2), h / 36);
+    // Filter-arg escaping: forward slashes, and the drive colon escaped inside quotes.
+    let font = font.to_string_lossy().replace('\\', "/").replace(':', "\\:").replace('\'', "");
+    format!(
+        "drawtext=fontfile='{font}':text='{WATERMARK_TEXT}':fontsize={size}:fontcolor=white@0.9:\
+         box=1:boxcolor=black@0.45:boxborderw={pad}:x=w-tw-{margin}:y=h-th-{margin}"
+    )
+}
+
 /// FFmpeg arguments (without the binary) for one export attempt into `out`.
 #[allow(clippy::too_many_arguments)]
 pub fn export_args(
@@ -146,6 +171,7 @@ pub fn export_args(
     opts: &ExportOptions,
     enc: Encoder,
     video_kbps: Option<u32>,
+    watermark_font: Option<&Path>,
 ) -> Vec<OsString> {
     let mut a: Vec<OsString> = Vec::new();
     let mut push = |v: &[&str]| a.extend(v.iter().map(OsString::from));
@@ -154,8 +180,16 @@ pub fn export_args(
     a.push(src.into());
     let mut push = |v: &[&str]| a.extend(v.iter().map(OsString::from));
     push(&["-map", "0:v:0"]);
-    if let Some(h) = opts.height.filter(|h| *h < src_height) {
-        push(&["-vf", &format!("scale=-2:{h}:flags=lanczos")]);
+    let scale_h = opts.height.filter(|h| *h < src_height);
+    let mut vf: Vec<String> = Vec::new();
+    if let Some(h) = scale_h {
+        vf.push(format!("scale=-2:{h}:flags=lanczos"));
+    }
+    if let Some(font) = watermark_font {
+        vf.push(watermark_filter(scale_h.unwrap_or(src_height), font));
+    }
+    if !vf.is_empty() {
+        push(&["-vf", &vf.join(",")]);
     }
     match audio_filter(&opts.tracks) {
         Some(g) => {
@@ -191,6 +225,7 @@ pub fn export_clip(ffmpeg: &Path, clip: &Clip, capture_dir: &Path, enc: Encoder,
     }
     let duration = t_out - t_in;
     let has_audio = !opts.tracks.is_empty();
+    let font = watermark_font();
 
     let dir = capture_dir.join("Exports");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -204,7 +239,7 @@ pub fn export_clip(ffmpeg: &Path, clip: &Clip, capture_dir: &Path, enc: Encoder,
                 Some(mb) => Some(video_kbps_for_cap(mb, duration, audio_kbps(has_audio, Some(mb)), scale)?),
                 None => None,
             };
-            let args = export_args(&clip.path, &tmp, t_in, t_out, clip.height, opts, enc, vk);
+            let args = export_args(&clip.path, &tmp, t_in, t_out, clip.height, opts, enc, vk, font.as_deref());
             crate::library::run_ffmpeg(ffmpeg, &args, crate::library::export_timeout(duration))?;
             let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
             match opts.max_mb {
@@ -275,9 +310,11 @@ mod tests {
             &opts(Some(10.0), Some(720), vec![ExportTrack { index: 0, volume: 1.0 }]),
             Encoder::H264Nvenc,
             Some(2357),
+            Some(Path::new(r"C:\Windows\Fonts\segoeuib.ttf")),
         ));
         assert!(a.contains("-ss 2.000 -to 32.000 -i in.mp4"), "{a}");
-        assert!(a.contains("-map 0:v:0 -vf scale=-2:720:flags=lanczos"), "{a}");
+        assert!(a.contains("-map 0:v:0 -vf scale=-2:720:flags=lanczos,drawtext="), "{a}");
+        assert!(a.contains("fontfile='C\\:/Windows/Fonts/segoeuib.ttf':text='Clipped with ClipVault':fontsize=17"), "{a}");
         assert!(a.contains("-map [aout] -c:a aac -b:a 96k -ac 2"), "{a}");
         assert!(a.contains("-c:v h264_nvenc -preset p6 -rc vbr -multipass fullres -b:v 2357k -maxrate 2357k -bufsize 4714k"), "{a}");
         assert!(a.ends_with("-movflags +faststart -f mp4 out.tmp"), "{a}");
@@ -294,8 +331,10 @@ mod tests {
             &opts(None, Some(1440), vec![]),
             Encoder::HevcNvenc,
             None,
+            None,
         ));
         assert!(!a.contains("scale="), "{a}");
+        assert!(!a.contains("-vf"), "{a}");
         assert!(a.contains("-an"), "{a}");
         assert!(a.contains("-c:v h264_nvenc -preset p6 -rc vbr -cq 19 -b:v 0"), "{a}");
     }
