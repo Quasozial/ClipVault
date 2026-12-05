@@ -1,11 +1,11 @@
 {
-    "version":  "0.5.3",
-    "notes":  "Fix: games known only by name whose exe is named differently (e.g. RV There Yet?, which runs Ride-Win64-Shipping.exe) are now found through their Steam install folder.",
-    "pub_date":  "2026-12-05T16:44:23Z",
+    "version":  "0.5.4",
+    "notes":  "Fix: when the game window records black (hidden from capture, not capturable, or not found), ClipVault now records the game\u0027s monitor instead and tells you.",
+    "pub_date":  "2026-12-05T18:19:02Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3VDRUNpQzBkeGxJclV5QWVkTVZkNUhvSzNmTUpmMS9kdDRYUGZOUlUxanFiQlJUZ1RPL3pmZzRpem1YUHRNMlFpZE5HeUJQUlZjT1MxYW9hNXVhdHdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDg5MDYzCWZpbGU6Q2xpcFZhdWx0XzAuNS4zX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuMwp1M0FJdVZmTWduM3dJVncvbHhpMmoweWVWR3A3bmRLRVQ5MFpzTVhmdWNtVGlndHYrSWtNeW1NOERzNjFnRjhZdnZxTjdPUHMzV2lSVUdKaGVtU0pBUT09Cg==",
-                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.3/ClipVault_0.5.3_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L29oTFlKc0JqY2o1b3NHb1lvT3dCdEdlekV3TWsxL1RMR2NLcDR1bGJESTNORFJEWHZhSU1VWndSTkkrQkFhR1FMcmJVbXduNlZNQUJwWmU3aTY5ZEFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk0NzQyCWZpbGU6Q2xpcFZhdWx0XzAuNS40X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuNAorN1JjT3ZTQzJvd3d5UTYvbld4NGhlZUtGWDNDZjdjM21HVGxKY1dFV1pvLzQrS1BFN1habnEzR1NEeUgzcnUraWM3cEJKZk5xMUdaa0RDRDJoY3RBdz09Cg==",
+                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.4/ClipVault_0.5.4_x64-setup.exe"
                                          }
                   }
 }
