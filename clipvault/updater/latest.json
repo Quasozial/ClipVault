@@ -1,11 +1,11 @@
 {
-    "version":  "0.5.2",
-    "notes":  "Fix: games imported from Moments without an exe name (e.g. Ready or Not) are now detected by name; Unreal Engine games are recorded from their real game process instead of the launcher.",
-    "pub_date":  "2026-12-05T16:24:55Z",
+    "version":  "0.5.3",
+    "notes":  "Fix: games known only by name whose exe is named differently (e.g. RV There Yet?, which runs Ride-Win64-Shipping.exe) are now found through their Steam install folder.",
+    "pub_date":  "2026-12-05T16:44:23Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3UvdEVhaXBHdlZha1dmN3ppVnNZKy85VVI1Z0tOQnhZUlBEem05ejZvQzZocWFkR05MUUVDSEFYSmpPSm1RWjNMcnpBK3YxRDVRUjZwQmhFaVpBYXdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDg3ODk1CWZpbGU6Q2xpcFZhdWx0XzAuNS4yX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuMgpwM0owWnd0MnU5RHRYTnpiSzNVbk9MQUJkS2JiQml4RE5FYlduMXpNMWRzK3pFTDMzUkxJK0JNSXlOYWVWQk9FMk5RcjhnaG1laTZ5QXljcUdvdDlDdz09Cg==",
-                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.2/ClipVault_0.5.2_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3VDRUNpQzBkeGxJclV5QWVkTVZkNUhvSzNmTUpmMS9kdDRYUGZOUlUxanFiQlJUZ1RPL3pmZzRpem1YUHRNMlFpZE5HeUJQUlZjT1MxYW9hNXVhdHdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDg5MDYzCWZpbGU6Q2xpcFZhdWx0XzAuNS4zX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuMwp1M0FJdVZmTWduM3dJVncvbHhpMmoweWVWR3A3bmRLRVQ5MFpzTVhmdWNtVGlndHYrSWtNeW1NOERzNjFnRjhZdnZxTjdPUHMzV2lSVUdKaGVtU0pBUT09Cg==",
+                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.3/ClipVault_0.5.3_x64-setup.exe"
                                          }
                   }
 }
