@@ -1,11 +1,11 @@
 {
-    "version":  "0.5.1",
-    "notes":  "- Exported clips now show the new ClipVault logo next to the \u0027Clipped with ClipVault\u0027 banner.\n- New app icon and top bar logo.\n- Compress all clips at once, with progress, cancel and a summary.",
-    "pub_date":  "2026-12-02T19:11:59Z",
+    "version":  "0.5.2",
+    "notes":  "Fix: games imported from Moments without an exe name (e.g. Ready or Not) are now detected by name; Unreal Engine games are recorded from their real game process instead of the launcher.",
+    "pub_date":  "2026-12-05T16:24:55Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L2dDb1EyYm93QjhCdUp6THJvTWpRY0JLSWl2TENwUFBNeStzeHJKaVcwY1JHS205dEk0SHV3QUg0Q2w5Y0hGUkV3VTZWSEwvb1M5NUxoam9WZHNjM2dJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MjM4NzE5CWZpbGU6Q2xpcFZhdWx0XzAuNS4xX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuMQpxUFlvdytqcXRVM0o3d3hKZTJKS2EzZExEbFRRYUwwUWRBT2ZGNmFSRzVXK2VXT01ncFdUSlFCbHF3YlhGVGtqYjRPSm5DRnVYTFh3WCtGNlhsQ1lCdz09Cg==",
-                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.1/ClipVault_0.5.1_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3UvdEVhaXBHdlZha1dmN3ppVnNZKy85VVI1Z0tOQnhZUlBEem05ejZvQzZocWFkR05MUUVDSEFYSmpPSm1RWjNMcnpBK3YxRDVRUjZwQmhFaVpBYXdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDg3ODk1CWZpbGU6Q2xpcFZhdWx0XzAuNS4yX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuMgpwM0owWnd0MnU5RHRYTnpiSzNVbk9MQUJkS2JiQml4RE5FYlduMXpNMWRzK3pFTDMzUkxJK0JNSXlOYWVWQk9FMk5RcjhnaG1laTZ5QXljcUdvdDlDdz09Cg==",
+                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.2/ClipVault_0.5.2_x64-setup.exe"
                                          }
                   }
 }
