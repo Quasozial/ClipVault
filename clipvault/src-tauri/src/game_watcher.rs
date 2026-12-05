@@ -6,7 +6,9 @@
 //! Rules (see `GameWatcher::tick`):
 //! - Match only on `exe_names` (case-insensitive file names; entries holding a
 //!   path are reduced to their file name). If `exe_names` is empty, the file
-//!   name of `path` is used. No launcher logic.
+//!   name of `path` is used. With neither (games taken from clip folder names),
+//!   the game name is matched against exe names (see `name_matches`); the exe
+//!   found that way is reported once by `GameWatcher::take_learned`.
 //! - First enabled running game in slice order wins; an already-active game
 //!   that is still running is kept (no flip-flopping).
 //! - When the active game disappears the target is held for `GRACE` (10 s).
@@ -19,7 +21,9 @@
 //!   supervisor does not need a restart); the new pid is available from
 //!   `GameWatcher::target` so the capture follows the game's window.
 //! - With several matching processes (Easy Anti-Cheat bootstrap and game),
-//!   the real game exe wins over the `_eac.exe` bootstrap.
+//!   the real game exe wins over the `_eac.exe` bootstrap, and an Unreal
+//!   Engine `*-Shipping.exe` wins over its launcher stub (`Game.exe` starts
+//!   `GameSteam-Win64-Shipping.exe`, which owns the window).
 
 use crate::db::games::Game;
 use std::path::Path;
@@ -106,19 +110,50 @@ pub fn game_exes(g: &Game) -> Vec<String> {
     v
 }
 
-/// pid of the first running process matching `g`, if any. The real game exe
-/// wins over an Easy Anti-Cheat bootstrap (`*_eac.exe`): only the game owns
-/// the window that capture follows.
-fn find_running(g: &Game, running: &[(u32, String)]) -> Option<u32> {
+/// Lowercase ASCII letters and digits only: "Ready or Not" -> "readyornot".
+fn name_key(s: &str) -> String {
+    s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Shortest game-name key matched against exe names (avoids "a" matching all).
+const MIN_NAME_KEY: usize = 4;
+
+/// A game known by name only matches an exe whose name starts with the name:
+/// "Ready or Not" -> `ReadyOrNot.exe`, `ReadyOrNotSteam-Win64-Shipping.exe`.
+fn name_matches(game_key: &str, exe: &str) -> bool {
+    game_key.len() >= MIN_NAME_KEY && name_key(exe.strip_suffix(".exe").unwrap_or(exe)).starts_with(game_key)
+}
+
+fn is_unreal_shipping(exe: &str) -> bool {
+    exe.ends_with("-shipping.exe")
+}
+
+/// `exe` (lowercase file name) is one of `exes`, or the Unreal Engine game
+/// started by one of them: `game.exe` -> `game*-shipping.exe`.
+fn exe_matches(exes: &[String], exe: &str) -> bool {
+    exes.iter().any(|e| {
+        e == exe
+            || (is_unreal_shipping(exe)
+                && e.strip_suffix(".exe").is_some_and(|stem| !stem.is_empty() && exe.starts_with(stem)))
+    })
+}
+
+/// pid and exe of the first running process matching `g`, if any, and
+/// whether it was found by name only. The real game wins over an Easy
+/// Anti-Cheat bootstrap (`*_eac.exe`) or an Unreal launcher stub: only the
+/// game owns the window that capture follows.
+fn find_running(g: &Game, running: &[(u32, String)]) -> Option<(u32, String, bool)> {
     if !g.enabled {
         return None;
     }
     let exes = game_exes(g);
+    let by_name = exes.is_empty();
+    let key = name_key(&g.name);
     running
         .iter()
-        .filter(|(_, n)| exes.iter().any(|e| e == n))
-        .min_by_key(|(_, n)| n.ends_with("_eac.exe"))
-        .map(|(p, _)| *p)
+        .filter(|(_, n)| if by_name { name_matches(&key, n) } else { exe_matches(&exes, n) })
+        .min_by_key(|(_, n)| (!is_unreal_shipping(n), n.ends_with("_eac.exe")))
+        .map(|(p, n)| (*p, n.clone(), by_name))
 }
 
 fn same_target(a: &CaptureTarget, b: &CaptureTarget) -> bool {
@@ -134,6 +169,8 @@ pub struct GameWatcher {
     active: Option<(i64, String, u32)>,
     gone_since: Option<Instant>,
     current: Option<CaptureTarget>,
+    /// (game id, exe) found by name for a game without exe names, not yet taken.
+    learned: Option<(i64, String)>,
 }
 
 impl Default for GameWatcher {
@@ -144,13 +181,19 @@ impl Default for GameWatcher {
 
 impl GameWatcher {
     pub fn new() -> Self {
-        Self { active: None, gone_since: None, current: None }
+        Self { active: None, gone_since: None, current: None, learned: None }
     }
 
     /// The current target as of the last tick, with the active game's latest
     /// pid (a pid-only change is not reported by [`GameWatcher::tick`]).
     pub fn target(&self) -> Option<&CaptureTarget> {
         self.current.as_ref()
+    }
+
+    /// The exe of a game that has no exe names, found by its name: the caller
+    /// stores it so the game's window can be found and Settings shows it.
+    pub fn take_learned(&mut self) -> Option<(i64, String)> {
+        self.learned.take()
     }
 
     /// Returns `Some` only when the target changed (always on the first tick).
@@ -165,9 +208,12 @@ impl GameWatcher {
 
         // Keep the active game while it runs, or during the grace period.
         if let Some((id, _, _)) = self.active.clone() {
-            let pid = games.iter().find(|g| g.id == id).and_then(|g| find_running(g, &running));
-            match pid {
-                Some(pid) => {
+            let found = games.iter().find(|g| g.id == id).and_then(|g| find_running(g, &running));
+            match found {
+                Some((pid, exe, by_name)) => {
+                    if by_name {
+                        self.learned = Some((id, exe));
+                    }
                     self.gone_since = None;
                     if let Some(a) = self.active.as_mut() {
                         a.2 = pid;
@@ -185,9 +231,11 @@ impl GameWatcher {
 
         // No active game: first enabled running game in slice order.
         if self.active.is_none() {
-            self.active = games
-                .iter()
-                .find_map(|g| find_running(g, &running).map(|p| (g.id, g.name.clone(), p)));
+            let found = games.iter().find_map(|g| find_running(g, &running).map(|f| (g, f)));
+            self.active = found.as_ref().map(|(g, (pid, _, _))| (g.id, g.name.clone(), *pid));
+            if let Some((g, (_, exe, true))) = found {
+                self.learned = Some((g.id, exe));
+            }
             self.gone_since = None;
         }
 
@@ -267,6 +315,38 @@ mod tests {
         assert_eq!(w.target(), Some(&g("Rocket League", 42)));
         assert_eq!(w.tick(t0 + s(4), &games, false, &procs(&[(42, "rocketleague.exe")])), None);
         assert_eq!(w.target(), Some(&g("Rocket League", 42)));
+    }
+
+    /// Games imported from clip folder names have no exe names: match by name.
+    /// Unreal: the launcher stub `ReadyOrNot.exe` stays running beside the
+    /// real `ReadyOrNotSteam-Win64-Shipping.exe`, which owns the window.
+    #[test]
+    fn game_without_exes_matches_by_name_and_prefers_unreal_shipping() {
+        let games = [game(39, "Ready or Not", &[], true)];
+        let running = procs(&[(10, "explorer.exe"), (31, "readyornot.exe"), (33, "readyornotsteam-win64-shipping.exe")]);
+        let mut w = GameWatcher::new();
+        assert_eq!(w.tick(Instant::now(), &games, false, &running), Some(g("Ready or Not", 33)));
+        assert_eq!(w.take_learned(), Some((39, "readyornotsteam-win64-shipping.exe".into())));
+        assert_eq!(w.take_learned(), None, "taken once");
+    }
+
+    #[test]
+    fn name_match_needs_a_long_enough_name_and_a_prefix() {
+        let games = [game(1, "A", &[], true), game(2, "Palworld", &[], true)];
+        let mut w = GameWatcher::new();
+        let running = procs(&[(1, "a.exe"), (2, "notpalworld.exe")]);
+        assert_eq!(w.tick(Instant::now(), &games, false, &running), Some(CaptureTarget::None));
+        assert_eq!(w.take_learned(), None);
+    }
+
+    #[test]
+    fn listed_unreal_stub_matches_its_shipping_exe() {
+        let games = [game(1, "RoN", &["ReadyOrNot.exe"], true)];
+        let mut w = GameWatcher::new();
+        let running = procs(&[(31, "readyornot.exe"), (33, "readyornotsteam-win64-shipping.exe")]);
+        assert_eq!(w.tick(Instant::now(), &games, false, &running), Some(g("RoN", 33)));
+        assert_eq!(w.take_learned(), None, "exe names known: nothing learned");
+        assert!(!exe_matches(&["game.exe".into()], "other-win64-shipping.exe"));
     }
 
     #[test]

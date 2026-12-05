@@ -41,6 +41,16 @@ fn watch(core: &AppCore, w: &mut GameWatcher, procs: &dyn ProcessSource, games: 
     w.tick(Instant::now(), games, desktop, procs)
 }
 
+/// Stores the exe found by name for a game that had none (games taken from
+/// clip folder names), so its window can be found and Settings lists it.
+fn learn_exe(core: &AppCore, games: &[Game], id: i64, exe: &str) {
+    let Some(g) = games.iter().find(|g| g.id == id) else { return };
+    tracing::info!("game {:?}: detected as {exe}; storing its exe name", g.name);
+    if let Err(e) = db::games::upsert_by_name(&locks::lock(&core.db), &g.name, &[exe.to_string()], g.path.as_deref()) {
+        tracing::error!("storing exe of game {:?}: {e:#}", g.name);
+    }
+}
+
 pub(super) async fn control_loop(
     core: Arc<AppCore>,
     procs: Box<dyn ProcessSource + Send>,
@@ -120,8 +130,13 @@ pub(super) async fn control_loop(
         if !retick {
             continue;
         }
-        let games = games(&core);
-        if let Some(t) = watch(&core, &mut watcher, procs.as_ref(), &games) {
+        let mut games = games(&core);
+        let changed = watch(&core, &mut watcher, procs.as_ref(), &games);
+        if let Some((id, exe)) = watcher.take_learned() {
+            learn_exe(&core, &games, id, &exe);
+            games = self::games(&core);
+        }
+        if let Some(t) = changed {
             tracing::info!("capture target: {t:?}");
             *locks::write(&core.target) = t.clone();
             locks::lock(&core.notices).new_capture();
