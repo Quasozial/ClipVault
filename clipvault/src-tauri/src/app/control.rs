@@ -19,6 +19,8 @@ use tokio::time::{interval, MissedTickBehavior};
 
 /// Game detection poll.
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the installed Steam games are read again (new installs).
+const STEAM_RESCAN: Duration = Duration::from_secs(300);
 const HEALTH_POLL: Duration = Duration::from_millis(250);
 /// Level reported for digital silence (log10(0) = -inf).
 const SILENCE_DBFS: f32 = -120.0;
@@ -93,6 +95,7 @@ pub(super) async fn control_loop(
         core.hevc_playable(),
     );
     let mut watcher = GameWatcher::new();
+    let mut steam_read: Option<Instant> = None;
     let mut tick = interval(WATCH_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -129,6 +132,11 @@ pub(super) async fn control_loop(
         };
         if !retick {
             continue;
+        }
+        if steam_read.is_none_or(|t| t.elapsed() >= STEAM_RESCAN) {
+            steam_read = Some(Instant::now());
+            let steam = tokio::task::spawn_blocking(crate::steam_games::installed).await.unwrap_or_default();
+            watcher.set_steam_games(&steam);
         }
         let mut games = games(&core);
         let changed = watch(&core, &mut watcher, procs.as_ref(), &games);

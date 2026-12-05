@@ -7,7 +7,9 @@
 //! - Match only on `exe_names` (case-insensitive file names; entries holding a
 //!   path are reduced to their file name). If `exe_names` is empty, the file
 //!   name of `path` is used. With neither (games taken from clip folder names),
-//!   the game name is matched against exe names (see `name_matches`); the exe
+//!   the game's Steam install folder (found by name, `set_steam_games`) is
+//!   matched against exe paths, else the game name against exe names (see
+//!   `name_matches`); the exe
 //!   found that way is reported once by `GameWatcher::take_learned`.
 //! - First enabled running game in slice order wins; an already-active game
 //!   that is still running is kept (no flip-flopping).
@@ -26,7 +28,8 @@
 //!   `GameSteam-Win64-Shipping.exe`, which owns the window).
 
 use crate::db::games::Game;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const GRACE: Duration = Duration::from_secs(10);
@@ -34,6 +37,10 @@ pub const GRACE: Duration = Duration::from_secs(10);
 pub trait ProcessSource {
     /// (pid, lowercase exe file name)
     fn running_exes(&self) -> Vec<(u32, String)>;
+    /// Full exe path of a process listed by the last `running_exes`.
+    fn exe_path(&self, _pid: u32) -> Option<PathBuf> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,7 +75,7 @@ impl ProcessSource for SysinfoProcesses {
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
-            sysinfo::ProcessRefreshKind::nothing(),
+            sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
         );
         sys.processes()
             .iter()
@@ -80,6 +87,11 @@ impl ProcessSource for SysinfoProcesses {
                 Some((pid, p.name().to_string_lossy().to_lowercase()))
             })
             .collect()
+    }
+
+    fn exe_path(&self, pid: u32) -> Option<PathBuf> {
+        let guard = self.sys.borrow();
+        guard.as_ref()?.process(sysinfo::Pid::from_u32(pid))?.exe().map(Path::to_path_buf)
     }
 }
 
@@ -124,6 +136,21 @@ fn name_matches(game_key: &str, exe: &str) -> bool {
     game_key.len() >= MIN_NAME_KEY && name_key(exe.strip_suffix(".exe").unwrap_or(exe)).starts_with(game_key)
 }
 
+/// Lowercase path with `\` separators and a trailing `\`, for prefix tests.
+fn dir_key(p: &Path) -> String {
+    let mut s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+    if !s.ends_with('\\') {
+        s.push('\\');
+    }
+    s
+}
+
+/// Helper exes that run beside a game from its folder (crash handlers,
+/// installers) and never are the game itself.
+fn is_helper(exe: &str) -> bool {
+    ["crash", "unins", "redist", "setup", "dxsetup"].iter().any(|h| exe.contains(h))
+}
+
 fn is_unreal_shipping(exe: &str) -> bool {
     exe.ends_with("-shipping.exe")
 }
@@ -138,22 +165,45 @@ fn exe_matches(exes: &[String], exe: &str) -> bool {
     })
 }
 
-/// pid and exe of the first running process matching `g`, if any, and
-/// whether it was found by name only. The real game wins over an Easy
-/// Anti-Cheat bootstrap (`*_eac.exe`) or an Unreal launcher stub: only the
-/// game owns the window that capture follows.
-fn find_running(g: &Game, running: &[(u32, String)]) -> Option<(u32, String, bool)> {
-    if !g.enabled {
-        return None;
+/// What a tick knows about the running processes.
+struct Running<'a> {
+    exes: Vec<(u32, String)>,
+    procs: &'a dyn ProcessSource,
+    /// Game-name key -> Steam install folder (`dir_key`).
+    steam: &'a HashMap<String, String>,
+}
+
+impl Running<'_> {
+    /// pid and exe of the first running process matching `g`, if any, and
+    /// whether it was found by name only. The real game wins over an Easy
+    /// Anti-Cheat bootstrap (`*_eac.exe`) or an Unreal launcher stub: only
+    /// the game owns the window that capture follows.
+    fn find(&self, g: &Game) -> Option<(u32, String, bool)> {
+        if !g.enabled {
+            return None;
+        }
+        let exes = game_exes(g);
+        let by_name = exes.is_empty();
+        let key = name_key(&g.name);
+        let pick = |filter: &dyn Fn(u32, &str) -> bool| {
+            self.exes
+                .iter()
+                .filter(|(p, n)| filter(*p, n))
+                .min_by_key(|(_, n)| (!is_unreal_shipping(n), n.ends_with("_eac.exe")))
+                .map(|(p, n)| (*p, n.clone(), by_name))
+        };
+        if !by_name {
+            return pick(&|_, n| exe_matches(&exes, n));
+        }
+        // Known by name only: a process started from its Steam folder, else
+        // an exe named like the game.
+        let in_steam_dir = self.steam.get(&key).and_then(|dir| {
+            pick(&|p, n| {
+                !is_helper(n) && self.procs.exe_path(p).is_some_and(|path| dir_key(&path).starts_with(dir.as_str()))
+            })
+        });
+        in_steam_dir.or_else(|| pick(&|_, n| name_matches(&key, n)))
     }
-    let exes = game_exes(g);
-    let by_name = exes.is_empty();
-    let key = name_key(&g.name);
-    running
-        .iter()
-        .filter(|(_, n)| if by_name { name_matches(&key, n) } else { exe_matches(&exes, n) })
-        .min_by_key(|(_, n)| (!is_unreal_shipping(n), n.ends_with("_eac.exe")))
-        .map(|(p, n)| (*p, n.clone(), by_name))
 }
 
 fn same_target(a: &CaptureTarget, b: &CaptureTarget) -> bool {
@@ -171,6 +221,8 @@ pub struct GameWatcher {
     current: Option<CaptureTarget>,
     /// (game id, exe) found by name for a game without exe names, not yet taken.
     learned: Option<(i64, String)>,
+    /// Game-name key -> Steam install folder (`dir_key`).
+    steam: HashMap<String, String>,
 }
 
 impl Default for GameWatcher {
@@ -181,13 +233,23 @@ impl Default for GameWatcher {
 
 impl GameWatcher {
     pub fn new() -> Self {
-        Self { active: None, gone_since: None, current: None, learned: None }
+        Self { active: None, gone_since: None, current: None, learned: None, steam: HashMap::new() }
     }
 
     /// The current target as of the last tick, with the active game's latest
     /// pid (a pid-only change is not reported by [`GameWatcher::tick`]).
     pub fn target(&self) -> Option<&CaptureTarget> {
         self.current.as_ref()
+    }
+
+    /// Installed Steam games (name, install folder), to find games known only
+    /// by name whose exe is named differently.
+    pub fn set_steam_games(&mut self, games: &[(String, PathBuf)]) {
+        self.steam = games
+            .iter()
+            .map(|(n, d)| (name_key(n), dir_key(d)))
+            .filter(|(k, _)| k.len() >= MIN_NAME_KEY)
+            .collect();
     }
 
     /// The exe of a game that has no exe names, found by its name: the caller
@@ -204,11 +266,11 @@ impl GameWatcher {
         desktop: bool,
         procs: &dyn ProcessSource,
     ) -> Option<CaptureTarget> {
-        let running = procs.running_exes();
+        let running = Running { exes: procs.running_exes(), procs, steam: &self.steam };
 
         // Keep the active game while it runs, or during the grace period.
         if let Some((id, _, _)) = self.active.clone() {
-            let found = games.iter().find(|g| g.id == id).and_then(|g| find_running(g, &running));
+            let found = games.iter().find(|g| g.id == id).and_then(|g| running.find(g));
             match found {
                 Some((pid, exe, by_name)) => {
                     if by_name {
@@ -231,7 +293,7 @@ impl GameWatcher {
 
         // No active game: first enabled running game in slice order.
         if self.active.is_none() {
-            let found = games.iter().find_map(|g| find_running(g, &running).map(|f| (g, f)));
+            let found = games.iter().find_map(|g| running.find(g).map(|f| (g, f)));
             self.active = found.as_ref().map(|(g, (pid, _, _))| (g.id, g.name.clone(), *pid));
             if let Some((g, (_, exe, true))) = found {
                 self.learned = Some((g.id, exe));
@@ -265,6 +327,16 @@ mod tests {
     impl ProcessSource for Fake {
         fn running_exes(&self) -> Vec<(u32, String)> {
             self.0.clone()
+        }
+    }
+    /// Processes with full exe paths.
+    struct FakePaths(Vec<(u32, &'static str)>);
+    impl ProcessSource for FakePaths {
+        fn running_exes(&self) -> Vec<(u32, String)> {
+            self.0.iter().map(|(p, path)| (*p, file_name_lower(path))).collect()
+        }
+        fn exe_path(&self, pid: u32) -> Option<PathBuf> {
+            self.0.iter().find(|(p, _)| *p == pid).map(|(_, path)| PathBuf::from(path))
         }
     }
     fn procs(v: &[(u32, &str)]) -> Fake {
@@ -328,6 +400,32 @@ mod tests {
         assert_eq!(w.tick(Instant::now(), &games, false, &running), Some(g("Ready or Not", 33)));
         assert_eq!(w.take_learned(), Some((39, "readyornotsteam-win64-shipping.exe".into())));
         assert_eq!(w.take_learned(), None, "taken once");
+    }
+
+    /// "RV There Yet?" runs as `Ride-Win64-Shipping.exe` from Steam's `Ride`
+    /// folder: found through the Steam install folder of the same name.
+    #[test]
+    fn game_without_exes_matches_a_process_from_its_steam_folder() {
+        let games = [game(610, "RV There Yet", &[], true)];
+        let mut w = GameWatcher::new();
+        w.set_steam_games(&[("RV There Yet?".into(), PathBuf::from(r"D:\SteamLibrary\steamapps\common\Ride"))]);
+        let running = FakePaths(vec![
+            (5, r"C:\Windows\explorer.exe"),
+            (6, r"D:\SteamLibrary\steamapps\common\Ride\Engine\Binaries\Win64\CrashReportClient.exe"),
+            (7, r"D:\SteamLibrary\steamapps\common\Ride\Ride\Binaries\Win64\Ride-Win64-Shipping.exe"),
+            (8, r"D:\SteamLibrary\steamapps\common\RideOther\Ride.exe"),
+        ]);
+        assert_eq!(w.tick(Instant::now(), &games, false, &running), Some(g("RV There Yet", 7)));
+        assert_eq!(w.take_learned(), Some((610, "ride-win64-shipping.exe".into())));
+    }
+
+    #[test]
+    fn steam_folder_helpers_alone_do_not_match() {
+        let games = [game(1, "Some Game", &[], true)];
+        let mut w = GameWatcher::new();
+        w.set_steam_games(&[("Some Game".into(), PathBuf::from(r"D:\S\common\SG"))]);
+        let running = FakePaths(vec![(6, r"D:\S\common\SG\UnityCrashHandler64.exe")]);
+        assert_eq!(w.tick(Instant::now(), &games, false, &running), Some(CaptureTarget::None));
     }
 
     #[test]

@@ -59,7 +59,7 @@ fn find_cs2_install_in(games: &[Game], steam_roots: &[PathBuf]) -> Option<PathBu
 }
 
 /// Quoted strings of a Valve KeyValues text, with `\\` and `\"` unescaped.
-fn vdf_tokens(text: &str) -> Vec<String> {
+pub(crate) fn vdf_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = text.chars();
     while let Some(c) = chars.next() {

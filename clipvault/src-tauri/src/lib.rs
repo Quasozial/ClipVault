@@ -23,6 +23,7 @@ pub mod overlay;
 pub mod relocate;
 pub mod rescan;
 pub mod rl_stats;
+pub mod steam_games;
 pub mod save;
 pub mod settings;
 pub mod thumbs;
