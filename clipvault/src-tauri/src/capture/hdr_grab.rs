@@ -37,7 +37,7 @@
 //! FFmpeg is not connected are dropped, the queue is bounded (oldest dropped),
 //! a respawned FFmpeg reconnects to a fresh listening instance.
 use crate::audio::pipes::{Instance, POLL};
-use crate::capture::window_grab::Rect;
+use crate::capture::window_grab::{MonitorFallback, Rect};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -76,8 +76,12 @@ pub struct HdrGrabConfig {
     pub pipe_name: String,
     /// `Some`: record the main window of a running process with one of these
     /// exe names (lowercase file names) with Windows.Graphics.Capture;
-    /// `output_idx` is then only the fallback when WGC is not supported.
+    /// `output_idx` is then the monitor recorded instead when WGC is not
+    /// supported or the window keeps recording black (see [`MonitorFallback`]).
     pub window_exes: Option<Vec<String>>,
+    /// Set once a shown game window recorded black: every later grabber of
+    /// the same capture (FFmpeg restarts) records `output_idx` right away.
+    pub window_fallback: Arc<AtomicBool>,
 }
 
 /// One-time user-facing message from the grabber (shown as a toast).
@@ -305,7 +309,10 @@ impl Drop for HdrGrabber {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use crate::capture::window_grab::{fit, letterbox, WindowPicture, WindowSource};
+    use crate::capture::display::game_window;
+    use crate::capture::window_grab::{
+        fit, letterbox, picture_is_black, BlackWatch, WindowPicture, WindowSource, WindowState, NO_WINDOW_FALLBACK,
+    };
     use windows::core::{s, Interface};
     use windows::Graphics::Capture::GraphicsCaptureSession;
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
@@ -324,6 +331,11 @@ mod imp {
     const SHADER: &str = include_str!("hdr_nv12.hlsl");
     /// A duplication that delivered no frame for this long is recreated.
     const DUP_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Recording the monitor because no game window was found: look for one
+    /// this often.
+    const WINDOW_BACK_CHECK: Duration = Duration::from_secs(2);
+    const NOTICE_NO_WINDOW: &str = "Game window not found – recording its monitor until it shows up";
+    const NOTICE_BLACK: &str = "Game window records black – recording its monitor instead";
 
     /// Constant buffer, laid out like `Params` in the shader (16-byte rows).
     #[repr(C)]
@@ -407,10 +419,16 @@ mod imp {
             notice("Window capture not supported – recording the monitor".into());
             cfg.window_exes = None;
         }
-        let setup = Gpu::new(&cfg, cfg.window_exes.is_some()).and_then(|gpu| {
+        // The game's window recorded black earlier in this capture.
+        let mut fallback = None;
+        if cfg.window_exes.is_some() && cfg.window_fallback.load(Ordering::SeqCst) {
+            tracing::info!("native capture: game window recorded black earlier, recording output {}", cfg.output_idx);
+            fallback = Some(MonitorFallback::Black);
+        }
+        let setup = Gpu::new(&cfg, cfg.window_exes.is_some() && fallback.is_none()).and_then(|gpu| {
             let source = match &cfg.window_exes {
-                Some(exes) => Some(WindowSource::new(&gpu.device, exes.clone(), notice.clone())?),
-                None => None,
+                Some(exes) if fallback.is_none() => Some(WindowSource::new(&gpu.device, exes.clone())?),
+                _ => None,
             };
             Ok((gpu, source))
         });
@@ -431,6 +449,11 @@ mod imp {
         let mut last_error: Option<String> = None;
         let mut retry_dup_at = Instant::now();
         let (mut frames, mut new_frames, mut black, mut stats_at) = (0u64, 0u64, 0u64, Instant::now());
+        // Window source: whether the last picture read back was black, and
+        // how long the recording stayed black.
+        let mut last_black = false;
+        let mut watch = BlackWatch::default();
+        let mut next_window_check = Instant::now();
         // Window source: the picture re-sent while the window shows no new frame.
         let mut last_view: Option<View> = None;
         let black_view = View {
@@ -468,6 +491,10 @@ mod imp {
             if let Some(i) = pending.take() {
                 match gpu.read_back(i, size) {
                     Ok(buf) => {
+                        if source.is_some() {
+                            let (w, h) = (cfg.out_w as usize, cfg.out_h as usize);
+                            last_black = picture_is_black(&buf, w, h);
+                        }
                         pipe.push(Arc::new(buf));
                         frames += 1;
                     }
@@ -501,11 +528,69 @@ mod imp {
                 if view.black {
                     black += 1;
                 }
+                let now = Instant::now();
+                let state = src.state();
+                let fell = if state == WindowState::Shown && src.cant_capture() {
+                    Some(MonitorFallback::Black)
+                } else {
+                    watch.observe(state, last_black, now)
+                };
+                if let Some(why) = fell {
+                    match Gpu::new(&cfg, false) {
+                        Ok(g) => {
+                            let (log, text) = match why {
+                                MonitorFallback::NoWindow => {
+                                    (format!("no game window for {} s", NO_WINDOW_FALLBACK.as_secs()), NOTICE_NO_WINDOW)
+                                }
+                                MonitorFallback::Black => {
+                                    cfg.window_fallback.store(true, Ordering::SeqCst);
+                                    ("game window recorded black".to_string(), NOTICE_BLACK)
+                                }
+                            };
+                            tracing::warn!("native capture: {log}, recording output {} instead", cfg.output_idx);
+                            notice(text.into());
+                            gpu = g;
+                            source = None;
+                            fallback = Some(why);
+                            (pending, last_view, last_black, last_error) = (None, None, false, None);
+                            watch = BlackWatch::default();
+                            retry_dup_at = now;
+                            next_window_check = now + WINDOW_BACK_CHECK;
+                            continue;
+                        }
+                        Err(e) => {
+                            // Keep the window; try again once the condition
+                            // has held for its whole duration again.
+                            report(&mut last_error, &e.context("monitor fallback"));
+                            watch = BlackWatch::default();
+                        }
+                    }
+                }
                 gpu.dispatch(&cfg, next_staging, &view);
                 pending = Some(next_staging);
                 next_staging ^= 1;
                 log_stats(pipe, &mut frames, &mut new_frames, &mut black, &mut stats_at);
                 continue;
+            }
+
+            // Recording the monitor until the game window shows up.
+            if fallback == Some(MonitorFallback::NoWindow) && Instant::now() >= next_window_check {
+                next_window_check = Instant::now() + WINDOW_BACK_CHECK;
+                let exes = cfg.window_exes.clone().unwrap_or_default();
+                if game_window(&exes).is_some_and(|(_, minimized)| !minimized) {
+                    match Gpu::new(&cfg, true).and_then(|g| Ok((WindowSource::new(&g.device, exes)?, g))) {
+                        Ok((src, g)) => {
+                            tracing::info!("native capture: game window found, recording it again");
+                            gpu = g;
+                            source = Some(src);
+                            fallback = None;
+                            (pending, last_view, last_black, last_error) = (None, None, false, None);
+                            watch = BlackWatch::default();
+                            continue;
+                        }
+                        Err(e) => report(&mut last_error, &e.context("back to window capture")),
+                    }
+                }
             }
 
             // 1. Newest desktop frame, if any.
@@ -1113,6 +1198,7 @@ mod tests {
             sdr_white: 3.0,
             pipe_name: hdr_pipe_name(&spec),
             window_exes: None,
+            window_fallback: Default::default(),
         }, Arc::new(|_| {}))
         .unwrap();
         let log = std::fs::File::create(dir.join("ffmpeg.log")).unwrap();
@@ -1133,7 +1219,7 @@ mod tests {
     #[ignore]
     fn hdr_grab_live() {
         let name = format!("clipvault_test_{}", uuid::Uuid::new_v4().simple());
-        let cfg = HdrGrabConfig { output_idx: 0, fps: 60, out_w: 1920, out_h: 1080, sdr_white: 3.0, pipe_name: name.clone(), window_exes: None };
+        let cfg = HdrGrabConfig { output_idx: 0, fps: 60, out_w: 1920, out_h: 1080, sdr_white: 3.0, pipe_name: name.clone(), window_exes: None, window_fallback: Default::default() };
         let g = HdrGrabber::start(cfg, Arc::new(|_| {})).expect("start");
         let mut f = std::fs::File::open(format!(r"\\.\pipe\{name}")).unwrap();
         let size = nv12_size(1920, 1080);

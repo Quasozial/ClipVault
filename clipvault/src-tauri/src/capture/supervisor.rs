@@ -729,6 +729,9 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
     // The native grabber's SDR white as requested; a run may fall back to ddagrab.
     let native_white = spec.hdr_sdr_white;
     let mut native = NativeFallback::default();
+    // Shared by every grabber of this capture: once the game window recorded
+    // black, later runs record its monitor right away.
+    let window_fallback = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     loop {
         run += 1;
@@ -749,7 +752,7 @@ async fn supervise(inner: Arc<Inner>, mut spec: CaptureSpec, stop: CancellationT
         let mut grabber: Option<HdrGrabber> = None;
         // A ddagrab fallback holds only until its backoff ends.
         spec.hdr_sdr_white = native_white.filter(|_| native.use_native(Instant::now()));
-        if let Some(cfg) = hdr_grab_config(&spec) {
+        if let Some(cfg) = hdr_grab_config(&spec, &window_fallback) {
             let events = inner.events.clone();
             let notice: crate::capture::hdr_grab::Notice = Arc::new(move |m| {
                 let _ = events.send(SupervisorEvent::Notice(m));
@@ -918,7 +921,7 @@ fn grab_failure(spec: &CaptureSpec, e: &str) -> GrabFailure {
 }
 
 /// Grabber settings for an HDR run, `None` when FFmpeg captures by itself.
-fn hdr_grab_config(spec: &CaptureSpec) -> Option<HdrGrabConfig> {
+fn hdr_grab_config(spec: &CaptureSpec, window_fallback: &Arc<std::sync::atomic::AtomicBool>) -> Option<HdrGrabConfig> {
     let white = spec.hdr_sdr_white.filter(|_| spec.video_source == VideoSource::Ddagrab)?;
     Some(HdrGrabConfig {
         output_idx: spec.output_idx,
@@ -928,6 +931,7 @@ fn hdr_grab_config(spec: &CaptureSpec) -> Option<HdrGrabConfig> {
         sdr_white: white,
         pipe_name: hdr_pipe_name(spec),
         window_exes: spec.game_window.clone(),
+        window_fallback: window_fallback.clone(),
     })
 }
 
@@ -1252,9 +1256,9 @@ mod tests {
         s.video_source = VideoSource::Ddagrab;
         s.hdr_sdr_white = Some(1.0);
         s.game_window = Some(vec!["rocketleague.exe".into()]);
-        assert_eq!(hdr_grab_config(&s).unwrap().window_exes, Some(vec!["rocketleague.exe".to_string()]));
+        assert_eq!(hdr_grab_config(&s, &Default::default()).unwrap().window_exes, Some(vec!["rocketleague.exe".to_string()]));
         s.game_window = None;
-        assert_eq!(hdr_grab_config(&s).unwrap().window_exes, None);
+        assert_eq!(hdr_grab_config(&s, &Default::default()).unwrap().window_exes, None);
     }
 
     #[test]

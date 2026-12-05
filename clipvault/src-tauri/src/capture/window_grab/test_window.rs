@@ -108,6 +108,12 @@ impl TestWindow {
         }
     }
 
+    /// Hides the window from screen capture, like games or anti-cheats that
+    /// set `WDA_EXCLUDEFROMCAPTURE` (capture then delivers black frames).
+    pub fn exclude_from_capture(&self) {
+        unsafe { SetWindowDisplayAffinity(hwnd(self.hwnd), WDA_EXCLUDEFROMCAPTURE) }.expect("SetWindowDisplayAffinity");
+    }
+
     /// New client size in physical pixels.
     pub fn resize(&self, w: i32, h: i32) {
         unsafe { set_client_size(hwnd(self.hwnd), w, h) };
@@ -166,6 +172,7 @@ pub fn config(exes: Vec<String>, sdr_white: f32) -> HdrGrabConfig {
         sdr_white,
         pipe_name: format!("clipvault_wtest_{}", uuid::Uuid::new_v4().simple()),
         window_exes: Some(exes),
+        window_fallback: Default::default(),
     }
 }
 

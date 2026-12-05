@@ -116,6 +116,94 @@ pub fn stalled(got_frame: bool, shown_since: Option<Instant>, now: Instant) -> b
     !got_frame && shown_since.is_some_and(|t| now.saturating_duration_since(t) >= STALL)
 }
 
+/// Luma at or below this counts as black (limited-range black is 16).
+pub const BLACK_LUMA: u8 = 24;
+/// Distance in pixels between the luma samples of [`picture_is_black`].
+const LUMA_STEP: usize = 16;
+
+/// Whether the Y plane `y` of a `w` x `h` picture is black: at most one in
+/// 200 grid samples is brighter than [`BLACK_LUMA`], so a cursor or a small
+/// loading spinner on black still counts as black. A short plane is not black.
+pub fn picture_is_black(y: &[u8], w: usize, h: usize) -> bool {
+    if w == 0 || h == 0 || y.len() < w * h {
+        return false;
+    }
+    let (mut samples, mut lit) = (0usize, 0usize);
+    for row in (LUMA_STEP / 2..h).step_by(LUMA_STEP) {
+        for &v in y[row * w..(row + 1) * w].iter().skip(LUMA_STEP / 2).step_by(LUMA_STEP) {
+            samples += 1;
+            lit += usize::from(v > BLACK_LUMA);
+        }
+    }
+    samples > 0 && lit * 200 <= samples
+}
+
+/// The game window as the recording sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowState {
+    /// No window of the game (still launching, or its window belongs to a
+    /// process with another exe name).
+    Missing,
+    Minimized,
+    /// Shown (captured or not).
+    Shown,
+}
+
+/// Why window capture gave way to recording the monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorFallback {
+    /// No game window for [`NO_WINDOW_FALLBACK`]: the monitor is recorded
+    /// until a game window shows up.
+    NoWindow,
+    /// The shown game window recorded black for [`BLACK_FALLBACK`] (hidden
+    /// from capture, not capturable, or black frames): the monitor is recorded
+    /// for the rest of the capture.
+    Black,
+}
+
+/// No game window this long while the game runs: record the monitor.
+pub const NO_WINDOW_FALLBACK: Duration = Duration::from_secs(60);
+/// A shown game window recording black this long: record the monitor. Long
+/// enough that a black loading screen does not count.
+pub const BLACK_FALLBACK: Duration = Duration::from_secs(30);
+
+/// Watches window capture for pictures that stay black while the game runs.
+#[derive(Debug, Default)]
+pub struct BlackWatch {
+    missing_since: Option<Instant>,
+    black_since: Option<Instant>,
+}
+
+impl BlackWatch {
+    /// Feeds one tick: the window state and whether the recorded picture is
+    /// black. Returns the fallback once its condition has held long enough
+    /// (and keeps returning it until reset). A minimized window is black by
+    /// design and resets the watch.
+    pub fn observe(&mut self, state: WindowState, black: bool, now: Instant) -> Option<MonitorFallback> {
+        fn held(since: &mut Option<Instant>, now: Instant, d: Duration) -> bool {
+            now.saturating_duration_since(*since.get_or_insert(now)) >= d
+        }
+        match state {
+            WindowState::Missing => {
+                self.black_since = None;
+                held(&mut self.missing_since, now, NO_WINDOW_FALLBACK).then_some(MonitorFallback::NoWindow)
+            }
+            WindowState::Minimized => {
+                *self = Self::default();
+                None
+            }
+            WindowState::Shown => {
+                self.missing_since = None;
+                if !black {
+                    self.black_since = None;
+                    return None;
+                }
+                held(&mut self.black_since, now, BLACK_FALLBACK).then_some(MonitorFallback::Black)
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) use source::WindowSource;
 
@@ -126,7 +214,6 @@ pub(crate) use source::WindowSource;
 mod source {
     use super::*;
     use crate::capture::display::game_window;
-    use crate::capture::hdr_grab::Notice;
     use anyhow::{Context, Result};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -159,10 +246,9 @@ mod source {
     const RECHECK: Duration = Duration::from_secs(2);
     /// Retry after a failed `CreateForWindow`/`StartCapture`.
     const RETRY: Duration = Duration::from_secs(2);
-    /// Found but not captured this long: tell the user once.
-    const TOAST_AFTER: Duration = STALL;
+    /// Found but not captured this long: the window cannot be captured.
+    const CANT_CAPTURE_AFTER: Duration = STALL;
     const FORMAT: DirectXPixelFormat = DirectXPixelFormat::R16G16B16A16Float;
-    pub const CANT_CAPTURE: &str = "Can't capture the game window – switch Game capture to Whole monitor in Settings";
 
     struct Session {
         hwnd: HWND,
@@ -220,7 +306,6 @@ mod source {
     pub(crate) struct WindowSource {
         device: IDirect3DDevice,
         exes: Vec<String>,
-        notice: Notice,
         session: Option<Session>,
         /// Last search result while there is no session.
         found: Option<(HWND, bool)>,
@@ -228,7 +313,8 @@ mod source {
         next_recheck: Instant,
         /// The window was found but capture failed since then.
         failing_since: Option<Instant>,
-        toasted: bool,
+        /// Found but not captured for [`CANT_CAPTURE_AFTER`] (see [`WindowSource::cant_capture`]).
+        cant_capture: bool,
         last_error: Option<String>,
         /// `IsBorderRequired` exists (Windows 11 / 10 2104+) and borderless
         /// access was granted (see [`borderless_allowed`]).
@@ -243,7 +329,7 @@ mod source {
     }
 
     impl WindowSource {
-        pub fn new(device: &ID3D11Device, exes: Vec<String>, notice: Notice) -> Result<WindowSource> {
+        pub fn new(device: &ID3D11Device, exes: Vec<String>) -> Result<WindowSource> {
             let dxgi: IDXGIDevice = device.cast().context("IDXGIDevice")?;
             let device: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
                 .context("CreateDirect3D11DeviceFromDXGIDevice")?
@@ -259,13 +345,12 @@ mod source {
             Ok(WindowSource {
                 device,
                 exes,
-                notice,
                 session: None,
                 found: None,
                 next_search: now,
                 next_recheck: now,
                 failing_since: None,
-                toasted: false,
+                cant_capture: false,
                 last_error: None,
                 borderless,
                 have_last: false,
@@ -293,6 +378,7 @@ mod source {
             };
             if frame.is_some() && self.failing_since.take().is_some() {
                 self.last_error = None;
+                self.cant_capture = false;
             }
             let pic = decide(&PictureState { found, minimized, capturing, new_frame: frame.is_some(), have_last: self.have_last });
             self.log_state(found, minimized, capturing);
@@ -356,6 +442,7 @@ mod source {
             self.found = game_window(&self.exes);
             let Some((hwnd, _)) = self.found else {
                 self.failing_since = None;
+                self.cant_capture = false;
                 return;
             };
             match self.start_session(hwnd) {
@@ -372,13 +459,28 @@ mod source {
         }
 
         /// The window is found but not captured (failed start or no frames):
-        /// toast once per capture when that lasts [`TOAST_AFTER`]. Cleared by
-        /// the first frame or when the window disappears.
+        /// [`WindowSource::cant_capture`] once that lasts [`CANT_CAPTURE_AFTER`].
+        /// Cleared by the first frame or when the window disappears.
         fn failing(&mut self, since: Instant, now: Instant) {
             let since = *self.failing_since.get_or_insert(since);
-            if !self.toasted && now.saturating_duration_since(since) >= TOAST_AFTER {
-                self.toasted = true;
-                (self.notice)(CANT_CAPTURE.to_string());
+            if !self.cant_capture && now.saturating_duration_since(since) >= CANT_CAPTURE_AFTER {
+                self.cant_capture = true;
+                tracing::warn!("window capture: game window found but not captured for {}s", CANT_CAPTURE_AFTER.as_secs());
+            }
+        }
+
+        /// The game window is shown but Windows will not capture it (start
+        /// fails or no frame ever arrives): the grabber records the monitor.
+        pub fn cant_capture(&self) -> bool {
+            self.cant_capture
+        }
+
+        /// The game window as of the last [`WindowSource::poll`].
+        pub fn state(&self) -> WindowState {
+            match self.logged {
+                Some((true, true, _)) => WindowState::Minimized,
+                Some((true, false, _)) => WindowState::Shown,
+                _ => WindowState::Missing,
             }
         }
 
@@ -602,6 +704,60 @@ mod tests {
         let s = PictureState { found: true, minimized: false, capturing: true, new_frame: false, have_last: false };
         assert_eq!(decide(&s), WindowPicture::Black);
     }
+
+    #[test] fn black_picture_detection() {
+        let (w, h) = (1920usize, 1080usize);
+        let mut y = vec![16u8; w * h];
+        assert!(picture_is_black(&y, w, h), "limited-range black");
+        // A cursor-sized bright spot does not count.
+        for row in 500..532 { for x in 900..932 { y[row * w + x] = 235; } }
+        assert!(picture_is_black(&y, w, h), "cursor on black");
+        // A dim but visible scene is not black.
+        let dim = vec![40u8; w * h];
+        assert!(!picture_is_black(&dim, w, h));
+        // Bright upper half: not black.
+        let mut half = vec![16u8; w * h];
+        half[..w * h / 2].fill(200);
+        assert!(!picture_is_black(&half, w, h));
+        assert!(!picture_is_black(&y[..10], w, h), "short plane");
+        assert!(!picture_is_black(&[], 0, 0));
+    }
+
+    #[test] fn black_watch_shown_black_window_falls_back_after_30s() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut w = BlackWatch::default();
+        assert_eq!(w.observe(WindowState::Shown, true, s(0)), None);
+        assert_eq!(w.observe(WindowState::Shown, true, s(29)), None);
+        assert_eq!(w.observe(WindowState::Shown, true, s(30)), Some(MonitorFallback::Black));
+    }
+
+    #[test] fn black_watch_resets_on_picture_and_minimize() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut w = BlackWatch::default();
+        w.observe(WindowState::Shown, true, s(0));
+        assert_eq!(w.observe(WindowState::Shown, false, s(20)), None, "a real picture resets");
+        assert_eq!(w.observe(WindowState::Shown, true, s(40)), None, "black again from 40 s");
+        assert_eq!(w.observe(WindowState::Minimized, true, s(69)), None, "minimized is black by design");
+        assert_eq!(w.observe(WindowState::Shown, true, s(70)), None);
+        assert_eq!(w.observe(WindowState::Shown, true, s(100)), Some(MonitorFallback::Black));
+    }
+
+    #[test] fn black_watch_missing_window_falls_back_after_60s() {
+        let t0 = Instant::now();
+        let s = |n| t0 + Duration::from_secs(n);
+        let mut w = BlackWatch::default();
+        assert_eq!(w.observe(WindowState::Missing, true, s(0)), None);
+        assert_eq!(w.observe(WindowState::Missing, true, s(59)), None);
+        assert_eq!(w.observe(WindowState::Missing, true, s(60)), Some(MonitorFallback::NoWindow));
+        // The window shows up: the missing timer is gone.
+        assert_eq!(w.observe(WindowState::Shown, false, s(61)), None);
+        assert_eq!(w.observe(WindowState::Missing, true, s(100)), None, "missing again from 100 s");
+        // A launching game with a black splash: missing then black never adds up.
+        assert_eq!(w.observe(WindowState::Shown, true, s(130)), None);
+        assert_eq!(w.observe(WindowState::Shown, true, s(159)), None);
+    }
 }
 
 /// Live window capture: needs an interactive desktop and a D3D11 GPU. Run with
@@ -629,6 +785,88 @@ mod live {
         for (x, y) in [(960, 0), (960, 1079), (420, 540), (1499, 540)] {
             assert_near(y_at(&f, x, y), 63, 3);
         }
+        drop(win);
+    }
+
+    #[test]
+    #[ignore]
+    fn window_hidden_from_capture_falls_back_to_monitor() {
+        // The window records black (excluded from capture): after 10-30 s the
+        // grabber records monitor 0, says so once, and later grabbers of the
+        // same capture start on the monitor.
+        use crate::capture::hdr_grab::nv12_size;
+        use std::io::Read;
+        use std::sync::Mutex;
+        let _l = live_lock();
+        let win = TestWindow::open(400, 400, (255, 0, 0));
+        win.exclude_from_capture();
+        let cfg = config(vec![this_exe()], window_sdr_white());
+        let flag = cfg.window_fallback.clone();
+        let name = cfg.pipe_name.clone();
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let n2 = notices.clone();
+        let grabber = HdrGrabber::start(cfg, Arc::new(move |m| n2.lock().unwrap().push(m))).expect("start grabber");
+        let mut pipe = std::fs::File::open(format!(r"\\.\pipe\{name}")).unwrap();
+        let mut f = vec![0u8; nv12_size(OUT_W, OUT_H)];
+        let t = std::time::Instant::now();
+        pipe.read_exact(&mut f).unwrap();
+        assert!(is_black(&f), "excluded window records black");
+        while notices.lock().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(40), "no fallback within 40 s");
+            pipe.read_exact(&mut f).unwrap();
+        }
+        let waited = t.elapsed();
+        // No frame at all: "found, not captured" after 10 s; black frames: 30 s.
+        assert!(waited >= Duration::from_secs(9), "fell back too early: {waited:?}");
+        println!("fell back after {waited:?}");
+        assert_eq!(notices.lock().unwrap().as_slice(), ["Game window records black \u{2013} recording its monitor instead"]);
+        assert!(flag.load(std::sync::atomic::Ordering::SeqCst), "sticky for the capture");
+        let t = std::time::Instant::now();
+        while is_black(&f) {
+            assert!(t.elapsed() < Duration::from_secs(3), "monitor picture within 3 s");
+            pipe.read_exact(&mut f).unwrap();
+        }
+        drop(grabber);
+        drop(win);
+    }
+
+    #[test]
+    #[ignore]
+    fn missing_window_records_monitor_until_it_shows_up() {
+        // No window for 60 s: monitor 0, one notice; the window opens: window
+        // capture again within a few seconds, and the fallback is not sticky.
+        use crate::capture::hdr_grab::nv12_size;
+        use std::io::Read;
+        use std::sync::Mutex;
+        let _l = live_lock();
+        let cfg = config(vec![this_exe()], window_sdr_white());
+        let flag = cfg.window_fallback.clone();
+        let name = cfg.pipe_name.clone();
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let n2 = notices.clone();
+        let grabber = HdrGrabber::start(cfg, Arc::new(move |m| n2.lock().unwrap().push(m))).expect("start grabber");
+        let mut pipe = std::fs::File::open(format!(r"\\.\pipe\{name}")).unwrap();
+        let mut f = vec![0u8; nv12_size(OUT_W, OUT_H)];
+        let t = std::time::Instant::now();
+        while notices.lock().unwrap().is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(70), "no fallback within 70 s");
+            pipe.read_exact(&mut f).unwrap();
+        }
+        assert!(t.elapsed() >= Duration::from_secs(59), "fell back too early: {:?}", t.elapsed());
+        assert_eq!(
+            notices.lock().unwrap().as_slice(),
+            ["Game window not found \u{2013} recording its monitor until it shows up"]
+        );
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst), "not sticky");
+        let win = TestWindow::open(400, 400, (255, 0, 0));
+        let t = std::time::Instant::now();
+        while !red_centre(&f) {
+            assert!(t.elapsed() < Duration::from_secs(6), "window recorded again within 6 s");
+            pipe.read_exact(&mut f).unwrap();
+        }
+        // Pillarboxed window, not the monitor.
+        assert_eq!(y_at(&f, 100, 540), 16);
+        drop(grabber);
         drop(win);
     }
 
