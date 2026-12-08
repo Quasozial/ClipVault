@@ -1,11 +1,11 @@
 {
-    "version":  "0.5.4",
-    "notes":  "Fix: when the game window records black (hidden from capture, not capturable, or not found), ClipVault now records the game\u0027s monitor instead and tells you.",
-    "pub_date":  "2026-12-05T18:19:02Z",
+    "version":  "0.5.5",
+    "notes":  "New Steam games are detected automatically: a game started from your Steam library that isn\u0027t in the game list yet is added and recorded right away (e.g. Ore Factory Squad). Turn it off in Settings if you don\u0027t want it recorded.",
+    "pub_date":  "2026-12-08T10:02:54Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L29oTFlKc0JqY2o1b3NHb1lvT3dCdEdlekV3TWsxL1RMR2NLcDR1bGJESTNORFJEWHZhSU1VWndSTkkrQkFhR1FMcmJVbXduNlZNQUJwWmU3aTY5ZEFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk0NzQyCWZpbGU6Q2xpcFZhdWx0XzAuNS40X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuNAorN1JjT3ZTQzJvd3d5UTYvbld4NGhlZUtGWDNDZjdjM21HVGxKY1dFV1pvLzQrS1BFN1habnEzR1NEeUgzcnUraWM3cEJKZk5xMUdaa0RDRDJoY3RBdz09Cg==",
-                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.4/ClipVault_0.5.4_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3RNcXlGYmlsWTF2S28welQwYm1tSFkxNHRqcmFETTBkOU95VTIxK3FDYW5NdFJ3T1BXbFdEekNCK2ZyNXkxYjJyTGVSaVpqQzJORGhpUmVFT0hCdndJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzI0MTc0CWZpbGU6Q2xpcFZhdWx0XzAuNS41X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuNQpXRFI5QTIwelRZZytjb2lxdFVSMXA0UWtTZGh1S2lIL0YxQUNBVzc3SVJUY3ByMzcwVUVkOUJJdy9TRHE1V1V0NkpDVkdDOTdscGhGa2taaUJ4MXREZz09Cg==",
+                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.5/ClipVault_0.5.5_x64-setup.exe"
                                          }
                   }
 }
