@@ -53,6 +53,22 @@ fn learn_exe(core: &AppCore, games: &[Game], id: i64, exe: &str) {
     }
 }
 
+/// Adds a running Steam game that was not in the list, so it is captured
+/// from the next tick on (no manual "add game" for new Steam games).
+fn add_discovered(core: &AppCore, name: &str, exe: &str) -> bool {
+    tracing::info!("new Steam game {name:?} running as {exe}; adding it to the game list");
+    match db::games::upsert_by_name(&locks::lock(&core.db), name, &[exe.to_string()], None) {
+        Ok(_) => {
+            core.ui.toast(APP_TITLE, &format!("Detected {name}: recording it from now on. Turn it off in Settings if you don't want it."));
+            true
+        }
+        Err(e) => {
+            tracing::error!("adding game {name:?}: {e:#}");
+            false
+        }
+    }
+}
+
 pub(super) async fn control_loop(
     core: Arc<AppCore>,
     procs: Box<dyn ProcessSource + Send>,
@@ -143,6 +159,11 @@ pub(super) async fn control_loop(
         if let Some((id, exe)) = watcher.take_learned() {
             learn_exe(&core, &games, id, &exe);
             games = self::games(&core);
+        }
+        if let Some((name, exe)) = watcher.take_discovered()
+            && add_discovered(&core, &name, &exe)
+        {
+            let _ = core.cmd_tx.send(Cmd::Retick);
         }
         if let Some(t) = changed {
             tracing::info!("capture target: {t:?}");

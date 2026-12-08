@@ -26,9 +26,14 @@
 //!   the real game exe wins over the `_eac.exe` bootstrap, and an Unreal
 //!   Engine `*-Shipping.exe` wins over its launcher stub (`Game.exe` starts
 //!   `GameSteam-Win64-Shipping.exe`, which owns the window).
+//! - With no game active, a process started from the install folder of a
+//!   Steam game that is not in the list at all (not even disabled, by name or
+//!   by exe) is reported once by `GameWatcher::take_discovered`; the caller
+//!   adds it, so new Steam games need no manual setup. Disabling it in
+//!   Settings keeps it ignored.
 
 use crate::db::games::Game;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -151,6 +156,21 @@ fn is_helper(exe: &str) -> bool {
     ["crash", "unins", "redist", "setup", "dxsetup"].iter().any(|h| exe.contains(h))
 }
 
+/// Exes that start a game but are not the game (their window is not it).
+fn is_launcher(exe: &str) -> bool {
+    exe.contains("launcher")
+}
+
+/// Steam apps that are not games and run all the time (name keys).
+const NOT_GAMES: [&str; 6] = [
+    "wallpaperengine",
+    "steamvr",
+    "steamworkscommonredistributables",
+    "losslessscaling",
+    "soundpad",
+    "fpsmonitor",
+];
+
 fn is_unreal_shipping(exe: &str) -> bool {
     exe.ends_with("-shipping.exe")
 }
@@ -171,38 +191,60 @@ struct Running<'a> {
     procs: &'a dyn ProcessSource,
     /// Game-name key -> Steam install folder (`dir_key`).
     steam: &'a HashMap<String, String>,
+    /// (name, name key, install folder) of every installed Steam game.
+    steam_names: &'a [(String, String, String)],
 }
 
 impl Running<'_> {
+    /// pid and exe of the first running process passing `filter`. The real
+    /// game wins over an Easy Anti-Cheat bootstrap (`*_eac.exe`) or an Unreal
+    /// launcher stub: only the game owns the window that capture follows.
+    fn pick(&self, filter: &dyn Fn(u32, &str) -> bool) -> Option<(u32, String)> {
+        self.exes
+            .iter()
+            .filter(|(p, n)| filter(*p, n))
+            .min_by_key(|(_, n)| (!is_unreal_shipping(n), n.ends_with("_eac.exe")))
+            .map(|(p, n)| (*p, n.clone()))
+    }
+
+    /// A process started from the Steam install folder `dir` (`dir_key`).
+    fn in_dir(&self, pid: u32, dir: &str) -> bool {
+        self.procs.exe_path(pid).is_some_and(|path| dir_key(&path).starts_with(dir))
+    }
+
     /// pid and exe of the first running process matching `g`, if any, and
-    /// whether it was found by name only. The real game wins over an Easy
-    /// Anti-Cheat bootstrap (`*_eac.exe`) or an Unreal launcher stub: only
-    /// the game owns the window that capture follows.
+    /// whether it was found by name only.
     fn find(&self, g: &Game) -> Option<(u32, String, bool)> {
         if !g.enabled {
             return None;
         }
         let exes = game_exes(g);
         let by_name = exes.is_empty();
-        let key = name_key(&g.name);
-        let pick = |filter: &dyn Fn(u32, &str) -> bool| {
-            self.exes
-                .iter()
-                .filter(|(p, n)| filter(*p, n))
-                .min_by_key(|(_, n)| (!is_unreal_shipping(n), n.ends_with("_eac.exe")))
-                .map(|(p, n)| (*p, n.clone(), by_name))
-        };
+        let tag = |(p, n)| (p, n, by_name);
         if !by_name {
-            return pick(&|_, n| exe_matches(&exes, n));
+            return self.pick(&|_, n| exe_matches(&exes, n)).map(tag);
         }
         // Known by name only: a process started from its Steam folder, else
         // an exe named like the game.
-        let in_steam_dir = self.steam.get(&key).and_then(|dir| {
-            pick(&|p, n| {
-                !is_helper(n) && self.procs.exe_path(p).is_some_and(|path| dir_key(&path).starts_with(dir.as_str()))
+        let key = name_key(&g.name);
+        let in_steam_dir = self.steam.get(&key).and_then(|dir| self.pick(&|p, n| !is_helper(n) && self.in_dir(p, dir)));
+        in_steam_dir.or_else(|| self.pick(&|_, n| name_matches(&key, n))).map(tag)
+    }
+
+    /// A running Steam game that is not in `games` at all (enabled or not,
+    /// by name or by exe): its Steam name and exe. Skips `seen` names.
+    fn discover(&self, games: &[Game], seen: &HashSet<String>) -> Option<(String, String)> {
+        let listed_names: HashSet<String> = games.iter().map(|g| name_key(&g.name)).collect();
+        let listed_exes: Vec<String> = games.iter().flat_map(game_exes).collect();
+        self.steam_names.iter().find_map(|(name, key, dir)| {
+            if listed_names.contains(key) || seen.contains(key) || NOT_GAMES.contains(&key.as_str()) {
+                return None;
+            }
+            self.pick(&|p, n| {
+                !is_helper(n) && !is_launcher(n) && !exe_matches(&listed_exes, n) && self.in_dir(p, dir)
             })
-        });
-        in_steam_dir.or_else(|| pick(&|_, n| name_matches(&key, n)))
+            .map(|(_, exe)| (name.clone(), exe))
+        })
     }
 }
 
@@ -223,6 +265,12 @@ pub struct GameWatcher {
     learned: Option<(i64, String)>,
     /// Game-name key -> Steam install folder (`dir_key`).
     steam: HashMap<String, String>,
+    /// (name, name key, install folder) of every installed Steam game.
+    steam_names: Vec<(String, String, String)>,
+    /// (Steam name, exe) of a running Steam game not in the list, not yet taken.
+    discovered: Option<(String, String)>,
+    /// Name keys already reported as discovered (once per run).
+    discovered_keys: HashSet<String>,
 }
 
 impl Default for GameWatcher {
@@ -233,7 +281,16 @@ impl Default for GameWatcher {
 
 impl GameWatcher {
     pub fn new() -> Self {
-        Self { active: None, gone_since: None, current: None, learned: None, steam: HashMap::new() }
+        Self {
+            active: None,
+            gone_since: None,
+            current: None,
+            learned: None,
+            steam: HashMap::new(),
+            steam_names: Vec::new(),
+            discovered: None,
+            discovered_keys: HashSet::new(),
+        }
     }
 
     /// The current target as of the last tick, with the active game's latest
@@ -245,11 +302,18 @@ impl GameWatcher {
     /// Installed Steam games (name, install folder), to find games known only
     /// by name whose exe is named differently.
     pub fn set_steam_games(&mut self, games: &[(String, PathBuf)]) {
-        self.steam = games
+        self.steam_names = games
             .iter()
-            .map(|(n, d)| (name_key(n), dir_key(d)))
-            .filter(|(k, _)| k.len() >= MIN_NAME_KEY)
+            .map(|(n, d)| (n.clone(), name_key(n), dir_key(d)))
+            .filter(|(_, k, _)| k.len() >= MIN_NAME_KEY)
             .collect();
+        self.steam = self.steam_names.iter().map(|(_, k, d)| (k.clone(), d.clone())).collect();
+    }
+
+    /// A running Steam game that is not in the game list (Steam name, exe):
+    /// the caller adds it, so it is captured from the next tick on.
+    pub fn take_discovered(&mut self) -> Option<(String, String)> {
+        self.discovered.take()
     }
 
     /// The exe of a game that has no exe names, found by its name: the caller
@@ -266,7 +330,7 @@ impl GameWatcher {
         desktop: bool,
         procs: &dyn ProcessSource,
     ) -> Option<CaptureTarget> {
-        let running = Running { exes: procs.running_exes(), procs, steam: &self.steam };
+        let running = Running { exes: procs.running_exes(), procs, steam: &self.steam, steam_names: &self.steam_names };
 
         // Keep the active game while it runs, or during the grace period.
         if let Some((id, _, _)) = self.active.clone() {
@@ -299,6 +363,12 @@ impl GameWatcher {
                 self.learned = Some((g.id, exe));
             }
             self.gone_since = None;
+            if self.active.is_none()
+                && let Some(found) = running.discover(games, &self.discovered_keys)
+            {
+                self.discovered_keys.insert(name_key(&found.0));
+                self.discovered = Some(found);
+            }
         }
 
         let target = match &self.active {
@@ -417,6 +487,51 @@ mod tests {
         ]);
         assert_eq!(w.tick(Instant::now(), &games, false, &running), Some(g("RV There Yet", 7)));
         assert_eq!(w.take_learned(), Some((610, "ride-win64-shipping.exe".into())));
+    }
+
+    /// A Steam game that is not in the list at all ("Ore Factory Squad") is
+    /// discovered from its install folder, reported once, and not captured
+    /// until the caller has added it.
+    #[test]
+    fn unlisted_steam_game_is_discovered_once() {
+        let mut w = GameWatcher::new();
+        w.set_steam_games(&[
+            ("Ore Factory Squad".into(), PathBuf::from(r"D:\SteamLibrary\steamapps\common\Ore Factory Squad")),
+            ("Wallpaper Engine".into(), PathBuf::from(r"D:\SteamLibrary\steamapps\common\wallpaper_engine")),
+        ]);
+        let running = FakePaths(vec![
+            (5, r"C:\Windows\explorer.exe"),
+            (6, r"D:\SteamLibrary\steamapps\common\wallpaper_engine\wallpaper32.exe"),
+            (7, r"D:\SteamLibrary\steamapps\common\Ore Factory Squad\UnityCrashHandler64.exe"),
+            (8, r"D:\SteamLibrary\steamapps\common\Ore Factory Squad\Ore Factory Squad.exe"),
+        ]);
+        let t0 = Instant::now();
+        assert_eq!(w.tick(t0, &[], false, &running), Some(CaptureTarget::None));
+        assert_eq!(w.take_discovered(), Some(("Ore Factory Squad".into(), "ore factory squad.exe".into())));
+        w.tick(t0 + s(2), &[], false, &running);
+        assert_eq!(w.take_discovered(), None, "reported once");
+
+        // Once added, it is captured like any listed game.
+        let games = [game(20, "Ore Factory Squad", &["ore factory squad.exe"], true)];
+        assert_eq!(w.tick(t0 + s(4), &games, false, &running), Some(g("Ore Factory Squad", 8)));
+    }
+
+    /// A game the user disabled, or whose exe a listed game already has, is
+    /// never discovered again under its Steam name.
+    #[test]
+    fn listed_or_disabled_steam_games_are_not_discovered() {
+        let mut w = GameWatcher::new();
+        w.set_steam_games(&[
+            ("Ore Factory Squad".into(), PathBuf::from(r"D:\S\common\OFS")),
+            ("Counter-Strike 2".into(), PathBuf::from(r"D:\S\common\Counter-Strike Global Offensive")),
+        ]);
+        let running = FakePaths(vec![
+            (8, r"D:\S\common\OFS\Ore Factory Squad.exe"),
+            (9, r"D:\S\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe"),
+        ]);
+        let games = [game(1, "Ore Factory Squad", &["other.exe"], false), game(2, "CS2", &["cs2.exe"], false)];
+        assert_eq!(w.tick(Instant::now(), &games, false, &running), Some(CaptureTarget::None));
+        assert_eq!(w.take_discovered(), None);
     }
 
     #[test]
