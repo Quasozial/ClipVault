@@ -1,11 +1,11 @@
 {
-    "version":  "0.5.5",
-    "notes":  "New Steam games are detected automatically: a game started from your Steam library that isn\u0027t in the game list yet is added and recorded right away (e.g. Ore Factory Squad). Turn it off in Settings if you don\u0027t want it recorded.",
-    "pub_date":  "2026-12-08T10:02:54Z",
+    "version":  "0.5.6",
+    "notes":  "Fixes audio hiccups in saved clips: no more tiny sound gaps every 2 seconds, and short stalls while recording no longer cut holes into the sound. Applies to newly saved clips; clips you already saved are unchanged.",
+    "pub_date":  "2026-12-27T19:47:40Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3RNcXlGYmlsWTF2S28welQwYm1tSFkxNHRqcmFETTBkOU95VTIxK3FDYW5NdFJ3T1BXbFdEekNCK2ZyNXkxYjJyTGVSaVpqQzJORGhpUmVFT0hCdndJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzI0MTc0CWZpbGU6Q2xpcFZhdWx0XzAuNS41X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuNQpXRFI5QTIwelRZZytjb2lxdFVSMXA0UWtTZGh1S2lIL0YxQUNBVzc3SVJUY3ByMzcwVUVkOUJJdy9TRHE1V1V0NkpDVkdDOTdscGhGa2taaUJ4MXREZz09Cg==",
-                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.5/ClipVault_0.5.5_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L2s2cGJuRUZQdy9RaU9TL2xHSXZqT0J3U3JMRm1UaTBvaGkwaHFpSll1RmtGaEV2Z1RWK1dtLzVPWWJ2bXYyelJtTkdyeUQrQ09HNjVuckRyMG11MGdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDAwODYwCWZpbGU6Q2xpcFZhdWx0XzAuNS42X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuNgo2VnZvb0dNL2ZNT0dvbTFNZFFncUFYc295WndHcjNnczh6WUxCNVp1ZDFQaE9mRzV0WUFwN0UwVjRkdGpaeFdwakVDNERLVFAwSVE5ZzAvV054RnNBdz09Cg==",
+                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.6/ClipVault_0.5.6_x64-setup.exe"
                                          }
                   }
 }
