@@ -218,6 +218,22 @@ mod save {
         (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
+    /// Longest step between consecutive packets of `stream`, in seconds.
+    fn longest_step(ff: &Path, file: &Path, stream: &str) -> f64 {
+        let out = Command::new(ffprobe(ff))
+            .args(["-v", "error", "-select_streams", stream, "-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+            .arg(file)
+            .output()
+            .unwrap();
+        let mut pts: Vec<f64> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
+            .collect();
+        pts.sort_by(f64::total_cmp);
+        assert!(pts.len() > 100, "{stream}: {} packets", pts.len());
+        pts.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max)
+    }
+
     fn assert_streams(p: &Probe) {
         let video = p.streams.iter().filter(|s| s.0 == "video").count();
         let audio: Vec<Option<&str>> =
@@ -267,6 +283,12 @@ mod save {
         assert!(moov < mdat, "moov after mdat: {atoms:?}");
         let (ok, errs) = decode_errors(&ff, &clip.path);
         assert!(ok, "decode failed: {errs}");
+        // Segments of one run join without a gap: an extra 20-30 ms at every
+        // 2 s join is an audible hiccup.
+        for (stream, frame) in [("v:0", 1.0 / 30.0), ("a:0", 1024.0 / 48_000.0), ("a:1", 1024.0 / 48_000.0), ("a:2", 1024.0 / 48_000.0)] {
+            let step = longest_step(&ff, &clip.path, stream);
+            assert!(step < frame + 0.003, "{stream}: {:.1} ms between packets, expected {:.1}", step * 1e3, frame * 1e3);
+        }
 
         // Row metadata.
         assert_eq!(clip.game, "Rocket League");

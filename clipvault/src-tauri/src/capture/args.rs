@@ -191,6 +191,30 @@ pub fn video_codec_args(encoder: Encoder, fps: u32, bitrate_kbps: u32) -> Vec<St
     v.into_iter().map(String::from).collect()
 }
 
+/// Timestamps for a PCM pipe: counted from the samples, steered by wall clock.
+///
+/// Packets arrive stamped with the wall-clock time at which FFmpeg finished
+/// reading them, i.e. their *last* sample: minus the packet's length and T0
+/// that is `read` on the shared clock. Used directly it turns every late read
+/// (FFmpeg starved by a game) into silence plus dropped samples, although the
+/// audio is complete and merely waited in the pipe, and into pitch wobble when
+/// small. So packets follow each other seamlessly (`next`) and only the
+/// *smallest* lateness within 2 s moves the clock: a delay always passes, while
+/// lost audio or a drifting device clock keeps every packet late. A packet
+/// more than 20 ms early proves `next` is late, which is corrected at once.
+/// `aresample` then stretches small corrections and pads large ones.
+///
+/// Registers: 0 next, 1 least lateness, 2 window start, 3 lateness, 4 read, 5 result.
+fn pipe_audio_filter(t0: &str) -> String {
+    format!(
+        "asetpts='st(4,PTS-(NB_SAMPLES/SR+{t0})/TB);\
+         if(eq(N,0),st(0,ld(4));st(1,1e15);st(2,ld(4)));\
+         st(3,ld(4)-ld(0));st(1,min(ld(1),ld(3)));\
+         if(lt(ld(3)*TB,-0.02)+gte((ld(4)-ld(2))*TB,2),st(0,ld(0)+ld(1));st(1,1e15);st(2,ld(4)));\
+         st(5,ld(0));st(0,ld(0)+NB_SAMPLES/SR/TB);ld(5)',aresample=async=1000"
+    )
+}
+
 /// Build the FFmpeg capture command line (excluding the executable).
 /// No `-fps_mode` is set: ddagrab's `framerate` and testsrc2's `rate` already yield CFR input.
 pub fn build_capture_args(spec: &CaptureSpec) -> Vec<String> {
@@ -262,13 +286,8 @@ pub fn build_capture_args(spec: &CaptureSpec) -> Vec<String> {
     ]);
 
     for (n, input) in spec.audio_inputs.iter().enumerate() {
-        // Pipe packets are stamped with the absolute wall-clock time at which the
-        // demuxer finished reading them, i.e. their *last* sample (measured +80 ms
-        // late without correction): subtract the packet duration, then T0, to put
-        // them on the shared clock. Unrebased they would sit decades ahead of the
-        // video and the muxer would stop reading the pipes.
         let (title, filter) = match input {
-            AudioInput::Pipe(p) => (p.title, format!("asetpts=PTS-NB_SAMPLES/SR/TB-{t0}/TB,aresample=async=1000")),
+            AudioInput::Pipe(p) => (p.title, pipe_audio_filter(&t0)),
             AudioInput::Silence { title } => (*title, "aresample=async=1000".to_string()),
         };
         push(&[
@@ -406,7 +425,7 @@ mod tests {
             assert_eq!(video_graph.matches("setpts=").count(), 1, "{video_graph}");
             assert!(source.starts_with(if src == VideoSource::Ddagrab { "ddagrab=" } else { "testsrc2=" }));
             // Pipe: absolute wall-clock timestamps minus T0; no per-stream STARTPTS.
-            assert!(a.contains(&format!("-filter:a:0 asetpts=PTS-NB_SAMPLES/SR/TB-{T0_S}/TB,aresample=async=1000")), "{a}");
+            assert!(a.contains(&format!("-filter:a:0 {}", pipe_audio_filter(T0_S))), "{a}");
             assert!(!a.contains("asetpts=PTS-STARTPTS,aresample"), "{a}");
             // Silence: stamped like the video.
             assert!(a.contains(&format!("-i anullsrc=r=48000:cl=stereo,{STAMP_A} ")), "{a}");
@@ -434,7 +453,7 @@ mod tests {
         let mut s = spec();
         s.wallclock_origin_us = 1_000_000_000_000_007;
         s.audio_inputs = pipes();
-        assert!(joined(&build_capture_args(&s)).contains("-1000000000.000007/TB,aresample"));
+        assert!(joined(&build_capture_args(&s)).contains("+1000000000.000007)/TB)"));
     }
 
     fn joined(a: &[String]) -> String {
@@ -525,7 +544,7 @@ mod tests {
             // Pipe timestamps are absolute wall-clock time; subtracting the shared
             // origin T0 puts them on the video's clock. Unrebased they sit ~55
             // years ahead of the video and the muxer stops reading the pipes.
-            assert!(a.contains(&format!("-filter:a:{i} asetpts=PTS-NB_SAMPLES/SR/TB-{T0_S}/TB,aresample=async=1000")), "{a}");
+            assert!(a.contains(&format!("-filter:a:{i} {}", pipe_audio_filter(T0_S))), "{a}");
         }
         let maps: Vec<&str> = v.windows(2).filter(|w| w[0] == "-map").map(|w| w[1].as_str()).collect();
         assert_eq!(maps, ["0:v", "1:a", "2:a", "3:a"]);

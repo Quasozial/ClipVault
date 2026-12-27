@@ -1,10 +1,12 @@
 //! Audio sources: WASAPI capture into a [`PipeWriter`] as 48 kHz stereo f32.
 //!
 //! Each [`AudioSource`] owns one thread (COM MTA) that:
-//! * every [`RECHECK`] (2 s) resolves its [`SourceKind`] to a concrete target
-//!   (device ID, Discord root PID, or silence) and (re)opens the capture when the
-//!   target changed or the previous attempt failed. Default devices are resolved
-//!   each time, so a change of the Windows default device is followed;
+//! * every [`RECHECK`] (2 s) gets its [`SourceKind`] resolved to a concrete
+//!   target (device ID, Discord root PID, or silence) and (re)opens the capture
+//!   when the target changed or the previous attempt failed. Default devices are
+//!   resolved each time, so a change of the Windows default device is followed.
+//!   A helper thread resolves ([`Resolver`]): a slow lookup must not hold up
+//!   the audio;
 //! * captures with `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` requesting 48 kHz
 //!   stereo f32, falling back to the device mix format plus [`Converter`] if a
 //!   device refuses;
@@ -24,6 +26,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -493,7 +496,8 @@ impl AudioSource {
             .name(format!("audio-{}", writer.pipe_name()))
             .spawn(move || {
                 let com = wasapi::initialize_mta();
-                run(&k, out, &sh);
+                let kind = k.clone();
+                run(&k, out, &sh, move || resolve_target(&kind));
                 if com.is_ok() {
                     wasapi::deinitialize();
                 }
@@ -539,17 +543,45 @@ impl Drop for AudioSource {
     }
 }
 
-fn run(kind: &SourceKind, mut out: Output, sh: &SourceShared) {
+/// Thread that resolves the target now and then every [`RECHECK`].
+struct Resolver {
+    targets: Receiver<Result<Target>>,
+    stop: Sender<()>,
+    thread: JoinHandle<()>,
+}
+
+impl Resolver {
+    fn start(resolve: impl Fn() -> Result<Target> + Send + 'static) -> std::io::Result<Resolver> {
+        let (tx, targets) = channel();
+        let (stop, stopped) = channel();
+        let thread = std::thread::Builder::new().name("audio-resolve".into()).spawn(move || {
+            let com = wasapi::initialize_mta();
+            while tx.send(resolve()).is_ok() && stopped.recv_timeout(RECHECK) == Err(RecvTimeoutError::Timeout) {}
+            if com.is_ok() {
+                wasapi::deinitialize();
+            }
+        })?;
+        Ok(Resolver { targets, stop, thread })
+    }
+
+    fn stop(self) {
+        drop(self.stop);
+        let _ = self.thread.join();
+    }
+}
+
+fn run(kind: &SourceKind, mut out: Output, sh: &SourceShared, resolve: impl Fn() -> Result<Target> + Send + 'static) {
     let who = out.writer.pipe_name().to_string();
     let mut cap: Option<Capture> = None;
     let mut current: Option<Target> = None;
-    let mut next_check = Instant::now();
     let mut buf = Vec::new();
+    let resolver = match Resolver::start(resolve) {
+        Ok(r) => r,
+        Err(e) => return sh.set_error(&who, format!("starting the resolver thread: {e}")),
+    };
     while !sh.stop.load(Ordering::SeqCst) {
-        let now = Instant::now();
-        if now >= next_check {
-            next_check = now + RECHECK;
-            match resolve_target(kind) {
+        if let Ok(resolved) = resolver.targets.try_recv() {
+            match resolved {
                 Ok(t) => {
                     let changed = current.as_ref() != Some(&t);
                     if changed || (cap.is_none() && t != Target::Silence) {
@@ -590,7 +622,6 @@ fn run(kind: &SourceKind, mut out: Output, sh: &SourceShared) {
                         sh.set_error(&who, format!("{t}: capture failed: {e:#}"));
                         *crate::locks::lock(&sh.status) = format!("{t} (lost; silence)");
                         cap = None;
-                        next_check = Instant::now() + RECHECK;
                     }
                 }
             }
@@ -598,6 +629,7 @@ fn run(kind: &SourceKind, mut out: Output, sh: &SourceShared) {
         }
         out.fill_silence(Instant::now());
     }
+    resolver.stop();
 }
 
 #[cfg(test)]
@@ -752,6 +784,37 @@ mod tests {
         assert!((levels[0].0 - 0.5).abs() < 1e-6, "{levels:?}");
         assert_eq!(levels[0].1, t - ms(50), "window = the two 50 ms chunks");
         assert_eq!(levels[1], (0.0, t + ms(50)));
+    }
+
+    /// Resolving the target can be slow on a busy machine (process snapshot,
+    /// device enumeration); audio must keep flowing meanwhile, or WASAPI's
+    /// 100 ms buffer overflows and the track gets a hole at every recheck.
+    #[test]
+    fn slow_recheck_does_not_stall_the_audio() {
+        let w = PipeWriter::new(&format!("clipvault_test_{}", uuid::Uuid::new_v4().simple())).unwrap();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let log = written.clone();
+        let out = Output {
+            writer: w,
+            pacer: Pacer::new(Instant::now()),
+            meter: LevelMeter::new(),
+            on_level: Some(Box::new(move |_, _| log.lock().unwrap().push(Instant::now()))),
+            zeros: Vec::new(),
+        };
+        let sh = Arc::new(SourceShared { stop: AtomicBool::new(false), last_error: Mutex::new(None), status: Mutex::new(String::new()) });
+        let sh2 = sh.clone();
+        let t = std::thread::spawn(move || {
+            run(&SourceKind::Silence, out, &sh2, || {
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(Target::Silence)
+            })
+        });
+        std::thread::sleep(RECHECK + Duration::from_millis(1500));
+        sh.stop.store(true, Ordering::SeqCst);
+        t.join().unwrap();
+        let at = written.lock().unwrap();
+        let longest = at.windows(2).map(|p| p[1] - p[0]).max().unwrap();
+        assert!(longest < Duration::from_millis(400), "no audio written for {longest:?}");
     }
 
     #[test]

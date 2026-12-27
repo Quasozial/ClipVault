@@ -221,6 +221,76 @@ mod av_sync {
         );
     }
 
+    /// Audio that reaches FFmpeg late but complete (FFmpeg or the machine was
+    /// busy) must come out unbroken: no silence inserted, no samples dropped.
+    #[test]
+    fn late_audio_delivery_leaves_no_hole() {
+        let Some(ff) = config() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let name = format!("clipvault_avsync_{}", uuid::Uuid::new_v4().simple());
+        let writer = PipeWriter::new(&name).unwrap();
+        let spec = CaptureSpec {
+            output_idx: 0,
+            fps: FPS,
+            out_w: 320,
+            out_h: 180,
+            hdr_sdr_white: None,
+            ddagrab_fallback: false,
+            encoder: Encoder::H264Nvenc,
+            bitrate_kbps: 1000,
+            audio_inputs: vec![AudioInput::Pipe(AudioPipe { pipe_name: name, title: "Sync" })],
+            segment_dir: dir.to_path_buf(),
+            segment_prefix: "s_".into(),
+            video_source: VideoSource::TestSrc,
+            wallclock_origin_us: unix_us(SystemTime::now()),
+            game_window: None,
+        };
+        let log = std::fs::File::create(dir.join("ffmpeg.log")).unwrap();
+        let mut child = Command::new(&ff)
+            .args(build_capture_args(&spec))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        // 1 kHz tone in 10 ms chunks; 5 s in, nothing for 350 ms, then all of it at once.
+        let start = Instant::now();
+        for k in 0..900u32 {
+            if k == 500 {
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            if let Some(d) = (start + Duration::from_millis(10) * k).checked_duration_since(Instant::now()) {
+                std::thread::sleep(d);
+            }
+            let chunk: Vec<f32> = (0..480)
+                .flat_map(|i| {
+                    let v = 0.5 * (std::f32::consts::TAU * (i % 48) as f32 / 48.0).sin();
+                    [v, v]
+                })
+                .collect();
+            writer.write(&chunk);
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // MPEG-TS files can be joined byte for byte; decode them as one stream.
+        let csv = std::fs::read_to_string(dir.join("s_list.csv")).unwrap();
+        let mut ts = Vec::new();
+        for seg in csv.lines().filter_map(|l| l.split(',').next()) {
+            ts.extend(std::fs::read(dir.join(seg)).unwrap());
+        }
+        let joined = dir.join("joined.ts");
+        std::fs::write(&joined, ts).unwrap();
+        let samples = decode_audio(&ff, &joined);
+        // Skip the start (FFmpeg opening its inputs) and look at 1 ms peaks.
+        let peaks: Vec<f32> =
+            samples[48_000 * 2..].as_chunks::<48>().0.iter().map(|c| c.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
+        assert!(peaks.len() > 4000, "covers the late delivery: {} ms", peaks.len());
+        let quiet = peaks.iter().filter(|p| **p < 0.3).count();
+        assert_eq!(quiet, 0, "{quiet} ms of the tone are missing");
+    }
+
     #[test]
     fn testsrc_and_pipe_share_wallclock_origin() {
         let Some(ff) = config() else { return };

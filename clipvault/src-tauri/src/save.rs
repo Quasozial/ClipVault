@@ -32,6 +32,7 @@
 use crate::capture::args::build_concat_args;
 use crate::capture::segments::{Segment, SegmentIndex};
 use crate::capture::supervisor::{Health, Supervisor};
+use crate::capture::ts_start::{seconds_between, start_ticks};
 use crate::db::clips::{self, Clip, Marker, MarkerKind};
 use crate::events::{BusEvent, EventBus};
 use crate::locks;
@@ -51,6 +52,8 @@ const WAIT_POLL: Duration = Duration::from_millis(100);
 const CONCAT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Segment granularity: a clip shorter than `save_length - this` is `short`.
 const SHORT_TOLERANCE_S: f64 = 2.5;
+/// A segment start further than this from where the list puts it is another clock.
+const MAX_JOIN_ERROR_S: f64 = 0.5;
 /// Capture infos kept for footage of earlier layouts still in the buffer.
 const MAX_LAYOUT_INFOS: usize = 16;
 /// `CREATE_NO_WINDOW`: no console window flashes up for FFmpeg.
@@ -249,7 +252,12 @@ impl SaveService {
         // 4. Concat into <name>.mp4.tmp, then rename.
         let list = temp.0.join("concat.txt");
         let files: Vec<PathBuf> = linked.iter().map(|s| s.path.clone()).collect();
-        std::fs::write(&list, concat_list(&files))
+        let streams = info.track_titles.len() + 1;
+        let segs = linked.clone();
+        let lengths = tokio::task::spawn_blocking(move || join_lengths(&segs, streams))
+            .await
+            .map_err(|e| format!("internal error: {e}"))?;
+        std::fs::write(&list, concat_list(&files, &lengths))
             .map_err(|e| format!("cannot write concat list {}: {e}", list.display()))?;
         let name = clip_filename(game, DateTime::<Local>::from(t_press));
         let final_path = unique_clip_path(&cfg.capture_dir, &name);
@@ -357,6 +365,22 @@ fn snapshot_and_link(
         return Err("all recorded segments were deleted before they could be saved".into());
     }
     Ok((selection.has_gap, layout, linked))
+}
+
+/// Exact distance from each segment's start to the next one's, so that the
+/// concat joins them without a gap (see `capture::ts_start`). `None` where the
+/// next segment does not directly follow (last one, another run, a hole) or a
+/// file cannot be read: FFmpeg then uses the file's own length.
+fn join_lengths(linked: &[Segment], streams: usize) -> Vec<Option<f64>> {
+    let starts: Vec<Option<u64>> = linked.iter().map(|s| start_ticks(&s.path, streams)).collect();
+    (0..linked.len())
+        .map(|i| {
+            let (seg, next) = (&linked[i], linked.get(i + 1)?);
+            let secs = seconds_between(starts[i]?, starts[i + 1]?);
+            // Every run has its own clock: only a plausible distance counts.
+            (next.index == seg.index + 1 && (secs - seg_secs(seg)).abs() < MAX_JOIN_ERROR_S).then_some(secs)
+        })
+        .collect()
 }
 
 /// Errors if the clip made of `linked` would not fit in `dir`. A failed probe
@@ -575,11 +599,14 @@ pub fn markers_for(segments: &[Segment], events: &[BusEvent], t_press: SystemTim
 
 /// FFmpeg concat-demuxer script. Paths use forward slashes inside single
 /// quotes; a `'` is written as `'\''`.
-pub fn concat_list(files: &[PathBuf]) -> String {
+pub fn concat_list(files: &[PathBuf], lengths: &[Option<f64>]) -> String {
     let mut s = String::from("ffconcat version 1.0\n");
-    for f in files {
+    for (i, f) in files.iter().enumerate() {
         let p = f.to_string_lossy().replace('\\', "/").replace('\'', r"'\''");
         s.push_str(&format!("file '{p}'\n"));
+        if let Some(secs) = lengths.get(i).copied().flatten() {
+            s.push_str(&format!("duration {secs:.6}\n"));
+        }
     }
     s
 }
@@ -689,8 +716,8 @@ mod tests {
     fn concat_list_escapes_paths() {
         let files = [PathBuf::from(r"C:\Users\O'Brien\save dir\0000.ts"), PathBuf::from(r"C:\x\0001.ts")];
         assert_eq!(
-            concat_list(&files),
-            "ffconcat version 1.0\nfile 'C:/Users/O'\\''Brien/save dir/0000.ts'\nfile 'C:/x/0001.ts'\n"
+            concat_list(&files, &[Some(2.0), None]),
+            "ffconcat version 1.0\nfile 'C:/Users/O'\\''Brien/save dir/0000.ts'\nduration 2.000000\nfile 'C:/x/0001.ts'\n"
         );
     }
 
