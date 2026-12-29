@@ -1,11 +1,11 @@
 {
-    "version":  "0.5.6",
-    "notes":  "Fixes audio hiccups in saved clips: no more tiny sound gaps every 2 seconds, and short stalls while recording no longer cut holes into the sound. Applies to newly saved clips; clips you already saved are unchanged.",
-    "pub_date":  "2026-12-27T19:47:40Z",
+    "version":  "0.5.7",
+    "notes":  "Fixes games not being detected when Steam is installed outside the usual folders on C: (for example on another drive). The Counter-Strike 2 integration finds Steam there too.",
+    "pub_date":  "2026-12-29T22:07:38Z",
     "platforms":  {
                       "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L2s2cGJuRUZQdy9RaU9TL2xHSXZqT0J3U3JMRm1UaTBvaGkwaHFpSll1RmtGaEV2Z1RWK1dtLzVPWWJ2bXYyelJtTkdyeUQrQ09HNjVuckRyMG11MGdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDAwODYwCWZpbGU6Q2xpcFZhdWx0XzAuNS42X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuNgo2VnZvb0dNL2ZNT0dvbTFNZFFncUFYc295WndHcjNnczh6WUxCNVp1ZDFQaE9mRzV0WUFwN0UwVjRkdGpaeFdwakVDNERLVFAwSVE5ZzAvV054RnNBdz09Cg==",
-                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.6/ClipVault_0.5.6_x64-setup.exe"
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTVkk4QkM1WEp4L3JwQ0dmdUh6N20xbVAxeGc4Ym5NVTE0NVZ4UjI5WGppTVA2VVJDYS9WdUZsbCthaTlQMDF3UXhOcDlkZnRlY20zNHlGcjY2TEFFUlBaeXhqNlErK2d3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTgyMDU4CWZpbGU6Q2xpcFZhdWx0XzAuNS43X3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjUuNwpLUDA5bHR1M1dleUhoTzNFbzM2UG1lODAzV1BzRGlodWRtRVVxQ2tiS2JZL09qZm1yU1oxNEJuVklBSExEYnRkeFpURHB3Qmd5ZUxsc2pxbmh5cnJBQT09Cg==",
+                                             "url":  "https://github.com/Quasozial/ClipVault/releases/download/v0.5.7/ClipVault_0.5.7_x64-setup.exe"
                                          }
                   }
 }
