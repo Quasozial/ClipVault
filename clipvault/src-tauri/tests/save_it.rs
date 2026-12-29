@@ -350,7 +350,9 @@ mod save {
         let Some(ff) = ffmpeg() else { return };
         let mut r = rig(&ff, Duration::from_secs(60));
         start_recording(&mut r).await;
-        sleep(Duration::from_secs(6)).await;
+        // Recording begins as a 2 s segment closes: an odd wait restarts
+        // mid-segment, so the lost partial segment makes a real hole.
+        sleep(Duration::from_secs(7)).await;
         start_recording(&mut r).await;
         sleep(Duration::from_secs(5)).await;
         let (clip, gap, _short) = unwrap_saved(r.svc.save(SystemTime::now(), "Rocket League").await);

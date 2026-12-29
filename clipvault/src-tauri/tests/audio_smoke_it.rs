@@ -69,9 +69,11 @@ mod audio_smoke {
     }
 
     /// (codec_type, duration from timestamps, duration from packet count) per stream.
+    /// The timestamps are the packets' own: ffprobe's stream `duration` is only an
+    /// estimate for MPEG-TS, up to 0.2 s short although no packet is missing.
     fn probe(ff: &Path, file: &Path) -> Vec<(String, f64, f64)> {
         let out = Command::new(ff.with_file_name("ffprobe.exe"))
-            .args(["-v", "error", "-count_packets", "-show_entries", "stream=codec_type,duration,nb_read_packets"])
+            .args(["-v", "error", "-show_entries", "stream=index,codec_type:packet=stream_index,pts_time"])
             .args(["-of", "json"])
             .arg(file)
             .output()
@@ -84,11 +86,18 @@ mod audio_smoke {
             .iter()
             .map(|s| {
                 let kind = s["codec_type"].as_str().unwrap_or("").to_string();
-                let d = s["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(-1.0);
-                let n: f64 = s["nb_read_packets"].as_str().and_then(|n| n.parse().ok()).unwrap_or(-1.0);
+                let pts: Vec<f64> = v["packets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| p["stream_index"] == s["index"])
+                    .map(|p| p["pts_time"].as_str().unwrap().parse().unwrap())
+                    .collect();
                 // 30 fps video; AAC packets carry 1024 samples at 48 kHz.
-                let by_packets = if kind == "video" { n / 30.0 } else { n * 1024.0 / 48_000.0 };
-                (kind, d, by_packets)
+                let packet = if kind == "video" { 1.0 / 30.0 } else { 1024.0 / 48_000.0 };
+                let first = pts.iter().copied().fold(f64::INFINITY, f64::min);
+                let last = pts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                (kind, last - first + packet, pts.len() as f64 * packet)
             })
             .collect()
     }
