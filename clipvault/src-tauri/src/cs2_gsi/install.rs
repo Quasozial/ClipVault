@@ -34,12 +34,9 @@ fn is_install(dir: &Path) -> bool {
 }
 
 /// The CS2 folder (holding `game\csgo\cfg`): from a library game's exe path,
-/// else from the Steam libraries of the usual Steam folders.
+/// else from the Steam libraries.
 pub fn find_cs2_install(games: &[Game]) -> Option<PathBuf> {
-    find_cs2_install_in(
-        games,
-        &[PathBuf::from(r"C:\Program Files (x86)\Steam"), PathBuf::from(r"C:\Program Files\Steam")],
-    )
+    find_cs2_install_in(games, &crate::steam_games::steam_roots())
 }
 
 fn find_cs2_install_in(games: &[Game], steam_roots: &[PathBuf]) -> Option<PathBuf> {

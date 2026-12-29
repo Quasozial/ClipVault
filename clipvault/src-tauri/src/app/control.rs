@@ -112,6 +112,7 @@ pub(super) async fn control_loop(
     );
     let mut watcher = GameWatcher::new();
     let mut steam_read: Option<Instant> = None;
+    let mut steam_count: Option<usize> = None;
     let mut tick = interval(WATCH_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -152,6 +153,10 @@ pub(super) async fn control_loop(
         if steam_read.is_none_or(|t| t.elapsed() >= STEAM_RESCAN) {
             steam_read = Some(Instant::now());
             let steam = tokio::task::spawn_blocking(crate::steam_games::installed).await.unwrap_or_default();
+            // An undetected game must be explainable from the log.
+            if steam_count.replace(steam.len()) != Some(steam.len()) {
+                tracing::info!("Steam games found: {} (Steam folders searched: {:?})", steam.len(), crate::steam_games::steam_roots());
+            }
             watcher.set_steam_games(&steam);
         }
         let mut games = games(&core);
